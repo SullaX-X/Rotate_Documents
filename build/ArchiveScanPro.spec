@@ -30,12 +30,14 @@ binaries += ort_bins
 hiddenimports += ort_hidden
 
 # Bundle PySide6 core/gui/widgets only via normal analysis + keep Qt tidy
-# Bundle ScanTailor CLI + DLLs if present
+# Bundle ScanTailor CLI + all DLLs/plugins recursively if present
 st_dir = ROOT / "bin" / "scantailor"
 if st_dir.is_dir():
-    for f in st_dir.iterdir():
+    for f in st_dir.rglob("*"):
         if f.is_file():
-            datas.append((str(f), "bin/scantailor"))
+            rel_parent = f.relative_to(st_dir).parent
+            dest = str(Path("bin/scantailor") / rel_parent) if str(rel_parent) != "." else "bin/scantailor"
+            datas.append((str(f), dest))
 
 a = Analysis(
     [str(ROOT / "main.py")],

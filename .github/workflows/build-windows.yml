@@ -30,29 +30,57 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
-      - name: Extract ScanTailor CLI + DLLs (if installer exists)
+      - name: Extract ScanTailor CLI + all DLLs
         shell: pwsh
         run: |
           python tools/extract_scantailor_dlls.py
-          if (-not (Test-Path "bin/scantailor/QtCore4.dll")) {
-            Write-Host "Downloading ScanTailor 0.9.11.1 64-bit installer for CLI DLLs..."
+          if (-not (Test-Path "bin/scantailor/libz.dll")) {
+            Write-Host "Downloading ScanTailor 0.9.11.1 64-bit installer for CLI & all runtime DLLs..."
             $url = "https://github.com/scantailor/scantailor/releases/download/RELEASE_0_9_11_1/scantailor-0.9.11.1-64bit-install.exe"
-            try {
-              Invoke-WebRequest -Uri $url -OutFile "st_setup.exe" -UseBasicParsing
-              7z x -y st_setup.exe -o"st_tmp" | Out-Null
-              New-Item -ItemType Directory -Force -Path "bin/scantailor" | Out-Null
-              foreach ($f in @("scantailor-cli.exe", "QtCore4.dll", "QtGui4.dll", "QtXml4.dll", "libtiff.dll")) {
-                $hit = Get-ChildItem -Path "st_tmp" -Filter $f -Recurse | Select-Object -First 1
-                if ($hit) { Copy-Item $hit.FullName "bin/scantailor/$f" -Force }
-              }
-            } catch {
-              Write-Warning "Could not download ScanTailor installer: $_"
+            Invoke-WebRequest -Uri $url -OutFile "st_setup.exe" -UseBasicParsing
+            7z x -y st_setup.exe -o"st_tmp" | Out-Null
+            New-Item -ItemType Directory -Force -Path "bin/scantailor" | Out-Null
+            $cli = Get-ChildItem -Path "st_tmp" -Filter "scantailor-cli.exe" -Recurse | Select-Object -First 1
+            if (-not $cli) { throw "scantailor-cli.exe not found inside ScanTailor installer" }
+            $stRoot = $cli.Directory.FullName
+            Copy-Item $cli.FullName "bin/scantailor/scantailor-cli.exe" -Force
+            Get-ChildItem -Path $stRoot -Filter "*.dll" -File | ForEach-Object {
+              Copy-Item $_.FullName "bin/scantailor/$($_.Name)" -Force
+            }
+            $imgfmt = Join-Path $stRoot "imageformats"
+            if (Test-Path $imgfmt) {
+              Copy-Item $imgfmt "bin/scantailor/imageformats" -Recurse -Force
             }
           }
-          Get-ChildItem -Path "bin/scantailor" -ErrorAction SilentlyContinue
+          Write-Host "Bundled ScanTailor files:"
+          Get-ChildItem -Path "bin/scantailor" -Recurse -File | Select-Object FullName, Length
+
+      - name: Verify extracted ScanTailor CLI
+        shell: pwsh
+        run: |
+          $out = & ".\bin\scantailor\scantailor-cli.exe" --help 2>&1 | Out-String
+          Write-Host "scantailor-cli exit code: $LASTEXITCODE"
+          if ($out -notmatch "Scan Tailor") {
+            Write-Host $out
+            throw "Extracted scantailor-cli.exe failed to run properly"
+          }
+          Write-Host "OK: extracted scantailor-cli.exe runs cleanly"
 
       - name: Build with PyInstaller
         run: pyinstaller --noconfirm --clean build/ArchiveScanPro.spec
+
+      - name: Verify packaged ScanTailor CLI inside dist
+        shell: pwsh
+        run: |
+          $cli = Get-ChildItem -Path "dist/ArchiveScanPro" -Filter "scantailor-cli.exe" -Recurse | Select-Object -First 1
+          if (-not $cli) { throw "scantailor-cli.exe missing from dist/ArchiveScanPro" }
+          Write-Host "Packaged CLI path: $($cli.FullName)"
+          $out = & $cli.FullName --help 2>&1 | Out-String
+          if ($out -notmatch "Scan Tailor") {
+            Write-Host $out
+            throw "Packaged scantailor-cli.exe failed to run from dist/ArchiveScanPro"
+          }
+          Write-Host "OK: packaged scantailor-cli.exe runs cleanly inside dist/ArchiveScanPro"
 
       - name: Package portable ZIP
         shell: pwsh
