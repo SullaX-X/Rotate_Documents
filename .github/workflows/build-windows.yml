@@ -4,13 +4,10 @@ on:
   workflow_dispatch:
   push:
     branches: [ main, master ]
-    paths:
-      - "app/**"
-      - "main.py"
-      - "requirements.txt"
-      - "build/**"
-      - "tools/extract_scantailor_dlls.py"
-      - ".github/workflows/build-windows.yml"
+    tags: [ "v*" ]
+
+permissions:
+  contents: write
 
 jobs:
   build-win64:
@@ -69,27 +66,91 @@ jobs:
       - name: Build with PyInstaller
         run: pyinstaller --noconfirm --clean build/ArchiveScanPro.spec
 
-      - name: Verify packaged ScanTailor CLI inside dist
+      - name: Run autonomous end-to-end self-test on packaged EXE
         shell: pwsh
         run: |
-          $cli = Get-ChildItem -Path "dist/ArchiveScanPro" -Filter "scantailor-cli.exe" -Recurse | Select-Object -First 1
-          if (-not $cli) { throw "scantailor-cli.exe missing from dist/ArchiveScanPro" }
-          Write-Host "Packaged CLI path: $($cli.FullName)"
-          $out = & $cli.FullName --help 2>&1 | Out-String
-          if ($out -notmatch "Scan Tailor") {
-            Write-Host $out
-            throw "Packaged scantailor-cli.exe failed to run from dist/ArchiveScanPro"
+          $reportPath = Join-Path (Get-Location) "selftest.json"
+          if (Test-Path $reportPath) { Remove-Item $reportPath -Force }
+          $p = Start-Process -FilePath ".\dist\ArchiveScanPro\ArchiveScanPro.exe" `
+            -ArgumentList "--self-test", "--self-test-report", "`"$reportPath`"" `
+            -Wait -PassThru
+          Write-Host "ArchiveScanPro.exe --self-test exit code: $($p.ExitCode)"
+          if (Test-Path $reportPath) {
+            Get-Content $reportPath
+          } else {
+            Write-Warning "selftest.json was not created"
           }
-          Write-Host "OK: packaged scantailor-cli.exe runs cleanly inside dist/ArchiveScanPro"
+          if ($p.ExitCode -ne 0) {
+            throw "Packaged ArchiveScanPro.exe --self-test failed with code $($p.ExitCode)"
+          }
 
-      - name: Package portable ZIP
+      - name: Package portable ZIP and SHA-256
         shell: pwsh
         run: |
           Compress-Archive -Path "dist/ArchiveScanPro/*" -DestinationPath "dist/ArchiveScanPro-win64.zip" -Force
+          $hash = (Get-FileHash "dist/ArchiveScanPro-win64.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  ArchiveScanPro-win64.zip" | Out-File -FilePath "dist/ArchiveScanPro-win64.zip.sha256" -Encoding ascii
+          Write-Host "SHA256: $hash"
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: ArchiveScanPro-win64
-          path: dist/ArchiveScanPro-win64.zip
+          path: |
+            dist/ArchiveScanPro-win64.zip
+            dist/ArchiveScanPro-win64.zip.sha256
           if-no-files-found: error
+
+      - name: Determine release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $tag = "${{ github.ref_name }}"
+          } else {
+            $tag = "v1.0.${{ github.run_number }}"
+          }
+          $shortSha = "${{ github.sha }}".Substring(0, 7)
+          $commitMsg = (git log -1 --pretty=%s).Trim()
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "short_sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $msgFile = Join-Path $env:RUNNER_TEMP "release_notes.md"
+          @"
+          ## ArchiveScanPro $tag — Автономная сборка для Windows 10 / 11 (x64)
+
+          Всё включено в один архив — **интернет и установка Python не требуются**.
+
+          ### Состав комплекта (всё из коробки)
+          - **ArchiveScanPro** (`PySide6` GUI, тёмная и светлая темы, Drag & Drop)
+          - **Локальный ИИ ориентации** (`rapid_orientation.onnx`, CPU, `0°/90°/180°/270°` + уверенность)
+          - **ScanTailor CLI** + все необходимые библиотеки (`Qt*4.dll`, `libtiff.dll`, `libz.dll`, `libpng.dll`, `libjpeg.dll`, `imageformats/`)
+          - **Встроенный OpenCV-движок** (выравнивание наклона, умная обрезка, 3 цветовых режима)
+          - **Lossless-сборка PDF** (`img2pdf`)
+
+          ### Как запустить
+          1. Скачайте **`ArchiveScanPro-win64.zip`** ниже.
+          2. Распакуйте архив в любую папку (например, `C:\ArchiveScanPro\`).
+          3. Запустите **`ArchiveScanPro.exe`**.
+
+          ### Проверка сборки
+          - Автоматический self-test упакованного `ArchiveScanPro.exe` на Windows прошёл успешно (PySide6, локальный ONNX ИИ, OpenCV, ScanTailor CLI, сборка PDF).
+          - Коммит: ``$shortSha`` — $commitMsg
+          "@ | Out-File -FilePath $msgFile -Encoding utf8
+          "notes_file=$msgFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $notes = "${{ steps.meta.outputs.notes_file }}"
+          $title = "ArchiveScanPro $tag — Windows 10/11 (x64)"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "dist/ArchiveScanPro-win64.zip" "dist/ArchiveScanPro-win64.zip.sha256" --clobber
+            gh release edit $tag --title $title --notes-file $notes --latest
+          } else {
+            gh release create $tag "dist/ArchiveScanPro-win64.zip" "dist/ArchiveScanPro-win64.zip.sha256" `
+              --title $title --notes-file $notes --target "${{ github.sha }}" --latest
+          }
