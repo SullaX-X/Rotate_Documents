@@ -32,6 +32,7 @@ class ManualOverrides:
     rotation_90: int | None = None
     deskew_angle: float | None = None
     crop_box_norm: tuple[float, float, float, float] | None = None
+    quad_norm: list[list[float]] | None = None  # 4 corners [[x,y],...] normalized on source image
     color_mode: ColorMode | None = None
     disable_crop: bool = False
 
@@ -40,6 +41,7 @@ class ManualOverrides:
             self.rotation_90 is not None
             or self.deskew_angle is not None
             or self.crop_box_norm is not None
+            or self.quad_norm is not None
             or self.color_mode is not None
             or self.disable_crop
         )
@@ -48,6 +50,7 @@ class ManualOverrides:
         self.rotation_90 = None
         self.deskew_angle = None
         self.crop_box_norm = None
+        self.quad_norm = None
         self.color_mode = None
         self.disable_crop = False
 
@@ -56,6 +59,7 @@ class ManualOverrides:
             "rotation_90": self.rotation_90,
             "deskew_angle": self.deskew_angle,
             "crop_box_norm": list(self.crop_box_norm) if self.crop_box_norm is not None else None,
+            "quad_norm": [[round(float(p[0]), 5), round(float(p[1]), 5)] for p in self.quad_norm] if self.quad_norm is not None else None,
             "color_mode": self.color_mode.value if self.color_mode is not None else None,
             "disable_crop": self.disable_crop,
         }
@@ -68,6 +72,10 @@ class ManualOverrides:
         crop_norm: tuple[float, float, float, float] | None = None
         if isinstance(crop_raw, (list, tuple)) and len(crop_raw) == 4:
             crop_norm = (float(crop_raw[0]), float(crop_raw[1]), float(crop_raw[2]), float(crop_raw[3]))
+        quad_raw = data.get("quad_norm")
+        quad_norm: list[list[float]] | None = None
+        if isinstance(quad_raw, (list, tuple)) and len(quad_raw) == 4:
+            quad_norm = [[float(p[0]), float(p[1])] for p in quad_raw]
         color_raw = data.get("color_mode")
         color_mode = None
         if color_raw is not None:
@@ -83,6 +91,7 @@ class ManualOverrides:
             rotation_90=rot,
             deskew_angle=deskew,
             crop_box_norm=crop_norm,
+            quad_norm=quad_norm,
             color_mode=color_mode,
             disable_crop=bool(data.get("disable_crop", False)),
         )
@@ -99,6 +108,8 @@ class DocumentRecord:
     detected_skew_angle: float = 0.0
     skew_confidence: float = 0.0
     crop_box_norm: tuple[float, float, float, float] | None = None
+    quad_norm: list[list[float]] | None = None
+    quad_confidence: float = 0.0
     review_reasons: list[str] = field(default_factory=list)
     error_message: str = ""
     engine_used: str = ""
@@ -127,6 +138,8 @@ class DocumentRecord:
             "detected_skew_angle": round(self.detected_skew_angle, 3),
             "skew_confidence": round(self.skew_confidence, 4),
             "crop_box_norm": [round(v, 5) for v in self.crop_box_norm] if self.crop_box_norm else None,
+            "quad_norm": [[round(float(p[0]), 5), round(float(p[1]), 5)] for p in self.quad_norm] if self.quad_norm else None,
+            "quad_confidence": round(self.quad_confidence, 4),
             "review_reasons": list(self.review_reasons),
             "error_message": self.error_message,
             "engine_used": self.engine_used,
@@ -141,6 +154,10 @@ class DocumentRecord:
         crop_norm: tuple[float, float, float, float] | None = None
         if isinstance(crop_raw, (list, tuple)) and len(crop_raw) == 4:
             crop_norm = (float(crop_raw[0]), float(crop_raw[1]), float(crop_raw[2]), float(crop_raw[3]))
+        quad_raw = data.get("quad_norm")
+        quad_norm: list[list[float]] | None = None
+        if isinstance(quad_raw, (list, tuple)) and len(quad_raw) == 4:
+            quad_norm = [[float(p[0]), float(p[1])] for p in quad_raw]
         try:
             status = DocStatus(data.get("status", DocStatus.PENDING.value))
         except Exception:
@@ -155,6 +172,8 @@ class DocumentRecord:
             detected_skew_angle=float(data.get("detected_skew_angle", 0.0)),
             skew_confidence=float(data.get("skew_confidence", 0.0)),
             crop_box_norm=crop_norm,
+            quad_norm=quad_norm,
+            quad_confidence=float(data.get("quad_confidence", 0.0)),
             review_reasons=[str(r) for r in data.get("review_reasons", [])],
             error_message=str(data.get("error_message", "")),
             engine_used=str(data.get("engine_used", "")),

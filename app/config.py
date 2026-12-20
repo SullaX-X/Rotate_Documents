@@ -23,9 +23,9 @@ class EngineMode(str, Enum):
     @property
     def label(self) -> str:
         return {
-            EngineMode.AUTO: "Авто (ScanTailor + ИИ)",
-            EngineMode.SCANTAILOR: "ScanTailor CLI",
-            EngineMode.OPENCV: "Встроенный OpenCV + ИИ",
+            EngineMode.AUTO: "Нейросети (DocAligner + ИИ)",
+            EngineMode.SCANTAILOR: "ScanTailor CLI + ИИ",
+            EngineMode.OPENCV: "OpenCV + ИИ (без DocAligner)",
         }[self]
 
 

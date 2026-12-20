@@ -7,10 +7,17 @@ from dataclasses import dataclass
 import numpy as np
 
 from app.config import AppSettings, EngineMode
+from app.engine.docaligner_ai import (
+    DocAlignerAI,
+    detect_document_quad,
+    full_page_quad_norm,
+    is_full_page_quad,
+    quad_norm_to_px,
+    quad_px_to_norm,
+    warp_perspective_quad,
+)
 from app.engine.io_utils import (
     get_image_dpi,
-    norm_to_px_box,
-    px_to_norm_box,
     read_image,
     rotate_90_cw,
     save_image,
@@ -26,42 +33,52 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class PreviewResult:
-    aligned_bgr: np.ndarray  # After 90-deg rotation + fine deskew (input for interactive crop box)
-    output_bgr: np.ndarray  # Final cropped + color-processed output preview
-    crop_box_norm: tuple[float, float, float, float]
+    source_bgr: np.ndarray  # Original image shown in the 4-corner trapezoid editor
+    aligned_bgr: np.ndarray  # Alias for source_bgr (for backward compatibility)
+    output_bgr: np.ndarray  # Exact final perspective-warped, oriented & color-processed result
+    quad_norm: list[list[float]]  # 4 normalized corner points [[x,y],...] on source_bgr
     record: DocumentRecord
     engine_label: str
 
 
 class DocumentPipeline:
-    """Unified archival document processing pipeline: AI Orientation -> Deskew -> Crop -> Color."""
+    """Unified WYSIWYG archival pipeline:
+    1. Local 4-corner trapezoid detection (DocAligner FastViT-SA24 + FlatbedSheetDetector)
+    2. 4-point perspective warp (flattens trapezoids & skewed pages cleanly)
+    3. 3-zone local Orientation AI (0° / 90° / 180° / 270°)
+    4. Fine residual deskew + optional color enhancement or ScanTailor CLI
+    """
 
     def __init__(self) -> None:
+        self.docaligner_ai = DocAlignerAI.shared()
         self.orientation_ai = OrientationAI.shared()
         self.scantailor = ScanTailorBackend()
         self.opencv = OpenCVArchivalBackend()
         self.sheet_detector = FlatbedSheetDetector()
 
     def get_engine_status(self, settings: AppSettings) -> tuple[str, bool]:
-        """Return (human-readable status text, scantailor_ready)."""
+        """Return (human-readable status text, primary_ai_ready)."""
+        da_ok = self.docaligner_ai.available
+        ori_ok = self.orientation_ai.available
         st_ok, st_msg, _ = self.scantailor.check_availability(settings.scantailor_cli_path)
-        ai_ok = self.orientation_ai.available
-        if settings.engine_mode == EngineMode.OPENCV:
-            ai_part = "ИИ готов" if ai_ok else "ИИ отключён"
-            return f"OpenCV + {ai_part}", False
-        if st_ok:
-            ai_part = " + ИИ" if ai_ok else ""
-            return f"ScanTailor CLI{ai_part} готов", True
-        if settings.engine_mode == EngineMode.SCANTAILOR:
-            return st_msg, False
-        ai_part = "ИИ готов" if ai_ok else "без ИИ"
-        return f"OpenCV ({ai_part}) • ScanTailor недоступен", False
 
-    def _should_use_scantailor(self, settings: AppSettings) -> bool:
+        if settings.engine_mode == EngineMode.SCANTAILOR:
+            if st_ok:
+                ai_part = " + ИИ" if ori_ok else ""
+                return f"ScanTailor CLI{ai_part} готов", True
+            return st_msg, False
+
         if settings.engine_mode == EngineMode.OPENCV:
-            return False
-        st_ok, _, _ = self.scantailor.check_availability(settings.scantailor_cli_path)
-        return st_ok
+            label = "OpenCV + ИИ ориентации" if ori_ok else "OpenCV (базовый)"
+            return label, ori_ok
+
+        if da_ok and ori_ok:
+            return "Нейросети готовы (DocAligner + ИИ)", True
+        if da_ok:
+            return "DocAligner готов (без ИИ ориент.)", True
+        if ori_ok:
+            return "OpenCV + ИИ (DocAligner не найден)", False
+        return "Базовый OpenCV (модели не найдены)", False
 
     def process_file(
         self,
@@ -71,7 +88,7 @@ class DocumentPipeline:
         force_preview_fast: bool = False,
         cached_source_bgr: np.ndarray | None = None,
     ) -> PreviewResult:
-        """Process a single document record according to settings and manual overrides."""
+        """Process a single document record with 100% WYSIWYG preview/output parity."""
         t0 = time.perf_counter()
         review_reasons: list[str] = []
 
@@ -82,32 +99,55 @@ class DocumentPipeline:
             record.processing_ms = (time.perf_counter() - t0) * 1000.0
             raise RuntimeError(record.error_message)
 
+        sh, sw = src_bgr.shape[:2]
         dpi = get_image_dpi(record.input_path, src_bgr.shape)
         record.source_dpi = dpi
 
-        # Stage 0: Isolate target physical sheet from raw flatbed folder scan
-        # (removes open-lid scanner strips and left bound-folder spine/stub when present).
-        # Bypassed if user explicitly requested "Вся страница" (disable_crop).
+        # Stage 1: 4-corner trapezoid detection / manual override on original source image
         crop_disabled = record.overrides.disable_crop or not settings.enable_crop
-        if settings.enable_sheet_extract and not record.overrides.disable_crop:
-            sheet_det = self.sheet_detector.detect(
+        quad_source = "full_page"
+
+        if crop_disabled:
+            quad_norm = full_page_quad_norm()
+            quad_px = quad_norm_to_px(quad_norm, sw, sh)
+            record.quad_confidence = 1.0
+        elif record.overrides.quad_norm is not None and len(record.overrides.quad_norm) == 4:
+            quad_norm = [[float(p[0]), float(p[1])] for p in record.overrides.quad_norm]
+            quad_px = quad_norm_to_px(quad_norm, sw, sh)
+            quad_source = "manual"
+            record.quad_confidence = 1.0
+        elif settings.enable_sheet_extract:
+            use_da = settings.engine_mode != EngineMode.OPENCV
+            qdet = detect_document_quad(
                 src_bgr,
                 remove_spine=settings.remove_folder_spine,
+                use_ai=use_da,
             )
-            sx, sy, sw, sh = sheet_det.box_px
-            sheet_bgr = src_bgr[sy : sy + sh, sx : sx + sw]
+            quad_px = qdet.quad_px
+            quad_norm = quad_px_to_norm(quad_px, sw, sh)
+            quad_source = qdet.source
+            record.quad_confidence = qdet.confidence
         else:
-            sheet_bgr = src_bgr
+            quad_norm = full_page_quad_norm()
+            quad_px = quad_norm_to_px(quad_norm, sw, sh)
+            record.quad_confidence = 1.0
 
-        # Stage 1: Orientation (0/90/180/270) on the isolated target sheet
+        record.quad_norm = quad_norm
+
+        # Stage 2: 4-point perspective warp (flattens trapezoids & skewed pages cleanly)
+        if crop_disabled or is_full_page_quad(quad_norm):
+            warped_bgr = src_bgr.copy()
+        else:
+            warped_bgr = warp_perspective_quad(src_bgr, quad_px)
+
+        # Stage 3: 3-zone local Orientation AI (0°/90°/180°/270°) on warped target sheet
         if record.overrides.rotation_90 is not None:
             rot_cw = int(record.overrides.rotation_90) % 360
         elif settings.enable_ai_orientation and self.orientation_ai.available:
-            pred = self.orientation_ai.predict(sheet_bgr)
+            pred = self.orientation_ai.predict(warped_bgr)
             record.detected_rotation_90 = pred.fix_cw
             record.orientation_confidence = pred.confidence
             if pred.confidence < settings.ai_confidence_threshold:
-                # Avoid risky blind flips when the classifier is uncertain — keep 0° and flag!
                 if pred.fix_cw != 0:
                     rot_cw = 0
                     review_reasons.append(
@@ -125,88 +165,73 @@ class DocumentPipeline:
             record.orientation_confidence = 0.0
             rot_cw = 0
 
-        upright_bgr = rotate_90_cw(sheet_bgr, rot_cw)
+        upright_bgr = rotate_90_cw(warped_bgr, rot_cw)
 
-        # Stage 2: OpenCV analysis (always run for fast interactive crop box & deskew metadata)
+        # Stage 4: Fine residual deskew (only if noticeable tilt remains after perspective warp)
         effective_color = record.overrides.color_mode or settings.color_mode
         border_mode = "paper" if effective_color.value == "natural" else "white"
 
         if record.overrides.deskew_angle is not None:
             skew_angle = float(record.overrides.deskew_angle)
+            record.detected_skew_angle = skew_angle
+            straight_bgr = self.opencv.rotate_deskew(upright_bgr, skew_angle, border_mode=border_mode)
         elif settings.enable_deskew:
             det_angle, skew_conf = self.opencv.detect_skew_angle(upright_bgr)
             record.detected_skew_angle = det_angle
             record.skew_confidence = skew_conf
-            skew_angle = det_angle
-            if abs(det_angle) >= 6.5 and skew_conf < 0.45:
-                review_reasons.append(
-                    f"Большой угол наклона ({det_angle:+.1f}°) при низкой уверенности — проверьте"
-                )
+            # Perspective warp already removes most skew; only rotate if clearly tilted
+            if abs(det_angle) >= 0.35 and skew_conf >= 0.35:
+                straight_bgr = self.opencv.rotate_deskew(upright_bgr, det_angle, border_mode=border_mode)
+            else:
+                straight_bgr = upright_bgr
         else:
             record.detected_skew_angle = 0.0
             record.skew_confidence = 1.0
-            skew_angle = 0.0
+            straight_bgr = upright_bgr
 
-        aligned_bgr = self.opencv.rotate_deskew(upright_bgr, skew_angle, border_mode=border_mode)
-        ah, aw = aligned_bgr.shape[:2]
-
-        # Stage 3: Content box detection / manual override
-        if crop_disabled:
-            crop_px = (0, 0, aw, ah)
-            crop_norm = (0.0, 0.0, 1.0, 1.0)
-        elif record.overrides.crop_box_norm is not None:
-            crop_norm = record.overrides.crop_box_norm
-            crop_px = norm_to_px_box(crop_norm, aw, ah)
-        else:
-            crop_px, crop_warnings = self.opencv.detect_content_box(
-                aligned_bgr,
-                sensitivity=settings.sensitivity,
-                margins_mm=settings.margins_mm,
-                dpi=dpi,
-            )
-            crop_norm = px_to_norm_box(crop_px, aw, ah)
-            review_reasons.extend(crop_warnings)
-
-        record.crop_box_norm = crop_norm
-
-        # Stage 4: Final render via ScanTailor CLI (when active & not live-slider preview) or OpenCV
-        use_st = (not force_preview_fast) and self._should_use_scantailor(settings)
-        engine_label = "OpenCV + ИИ" if self.orientation_ai.available else "OpenCV"
+        # Stage 5: Optional ScanTailor CLI (when explicitly selected in Advanced Settings) or direct color mode
         output_bgr: np.ndarray | None = None
+        if quad_source == "docaligner_ai":
+            engine_label = "DocAligner + ИИ"
+        elif quad_source == "manual":
+            engine_label = "Ручная трапеция"
+        elif quad_source == "sheet_detector":
+            engine_label = "OpenCV + ИИ"
+        else:
+            engine_label = "Полная стр."
 
-        if use_st:
+        if (
+            settings.engine_mode == EngineMode.SCANTAILOR
+            and not force_preview_fast
+            and self.scantailor.check_availability(settings.scantailor_cli_path)[0]
+        ):
             try:
+                uh, uw = upright_bgr.shape[:2]
                 st_manual_angle = float(record.overrides.deskew_angle) if record.overrides.deskew_angle is not None else None
-                st_manual_crop = None
-                if record.overrides.crop_box_norm is not None:
-                    # Convert normalized box from OpenCV aligned space onto upright space for ScanTailor
-                    uh, uw = upright_bgr.shape[:2]
-                    st_manual_crop = norm_to_px_box(record.overrides.crop_box_norm, uw, uh)
+                # Respect already-applied 4-corner perspective warp when manual/DocAligner cropped
+                st_crop = (0, 0, uw, uh) if (crop_disabled or quad_source in ("manual", "docaligner_ai")) else None
                 output_bgr, meta = self.scantailor.process_image(
                     upright_bgr,
                     dpi=dpi,
                     settings=settings,
                     manual_angle=st_manual_angle,
-                    manual_crop_px=st_manual_crop,
+                    manual_crop_px=st_crop,
                     color_mode_override=record.overrides.color_mode,
-                    disable_crop=crop_disabled,
+                    disable_crop=(st_crop is not None),
                 )
                 engine_label = meta.get("engine", "ScanTailor CLI")
             except Exception as exc:
-                logger.warning("ScanTailor fallback to OpenCV for %s: %s", record.input_path, exc)
-                review_reasons.append("ScanTailor не справился с кадром — применён резервный OpenCV")
+                logger.warning("ScanTailor fallback for %s: %s", record.input_path, exc)
+                review_reasons.append("ScanTailor не справился с кадром — применён резервный режим")
                 output_bgr = None
 
         if output_bgr is None:
-            cx, cy, cw, ch = crop_px
-            cropped = aligned_bgr[cy : cy + ch, cx : cx + cw]
-            output_bgr = self.opencv.apply_color_mode(cropped, effective_color)
+            output_bgr = self.opencv.apply_color_mode(straight_bgr, effective_color)
 
         record.engine_used = engine_label
         record.review_reasons = review_reasons
         record.error_message = ""
 
-        # Preserve explicit APPROVED status when user manually saved/approved
         if not force_preview_fast:
             if record.overrides.has_any() and save_output:
                 record.status = DocStatus.APPROVED if record.status == DocStatus.APPROVED else (
@@ -233,9 +258,10 @@ class DocumentPipeline:
 
         record.processing_ms = (time.perf_counter() - t0) * 1000.0
         return PreviewResult(
-            aligned_bgr=aligned_bgr,
+            source_bgr=src_bgr,
+            aligned_bgr=src_bgr,
             output_bgr=output_bgr,
-            crop_box_norm=crop_norm,
+            quad_norm=quad_norm,
             record=record,
             engine_label=engine_label,
         )

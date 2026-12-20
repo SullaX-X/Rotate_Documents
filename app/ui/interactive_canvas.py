@@ -1,9 +1,22 @@
 from __future__ import annotations
 
+import math
+
 import cv2
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QImage, QMouseEvent, QPainter, QPen, QWheelEvent
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QImage,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPolygonF,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -27,21 +40,35 @@ def bgr_to_qimage(img_bgr: np.ndarray) -> QImage:
     return qimg.copy()
 
 
+def _point_dist(a: QPointF, b: QPointF) -> float:
+    return math.hypot(a.x() - b.x(), a.y() - b.y())
+
+
+def _is_valid_convex_quad(pts: list[list[float]]) -> bool:
+    if len(pts) != 4:
+        return False
+    arr = np.asarray(pts, dtype=np.float32).reshape(4, 2)
+    area = float(cv2.contourArea(arr))
+    if area < 0.01:
+        return False
+    return bool(cv2.isContourConvex(arr))
+
+
 class DocumentCanvas(QWidget):
-    """Zoomable, pannable document canvas with optional alignment grid and 8-handle crop box."""
+    """Zoomable, pannable document canvas with interactive 4-corner trapezoid editor."""
 
-    cropBoxChanged = Signal(float, float, float, float)  # x, y, w, h normalized [0..1]
-    cropBoxCommitted = Signal(float, float, float, float)
+    quadChanged = Signal(object)  # list[list[float]] of 4 [x, y] points normalized [0..1]
+    quadCommitted = Signal(object)
 
-    HANDLE_PX = 9.0
-    MIN_CROP_NORM = 0.04
+    CORNER_HIT_PX = 14.0
+    EDGE_HIT_PX = 11.0
 
-    def __init__(self, title: str = "", editable_crop: bool = False, parent: QWidget | None = None) -> None:
+    def __init__(self, title: str = "", editable_quad: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.title = title
-        self.editable_crop = editable_crop
+        self.editable_quad = editable_quad
         self._qimage: QImage | None = None
-        self._crop_norm: tuple[float, float, float, float] | None = None
+        self._quad_norm: list[list[float]] | None = None
         self._show_grid: bool = False
         self._theme: str = "dark"
         self._zoom: float = 1.0
@@ -49,9 +76,11 @@ class DocumentCanvas(QWidget):
         self._placeholder: str = "Выберите папку или перетащите сканы сюда"
 
         # Interaction state
-        self._drag_mode: str | None = None  # None | "pan" | "move" | "l" | "r" | "t" | "b" | "tl" | "tr" | "bl" | "br"
+        # drag_mode: None | "pan" | "move" | ("corner", i) | ("edge", i)
+        self._drag_mode: object = None
+        self._hover_target: object = None
         self._drag_start_pos = QPointF()
-        self._drag_start_crop: tuple[float, float, float, float] | None = None
+        self._drag_start_quad: list[list[float]] | None = None
         self._drag_start_pan = QPointF()
 
         self.setMouseTracking(True)
@@ -64,8 +93,8 @@ class DocumentCanvas(QWidget):
             self._pan_offset = QPointF(0.0, 0.0)
         self.update()
 
-    def set_crop_box(self, crop_norm: tuple[float, float, float, float] | None) -> None:
-        self._crop_norm = crop_norm
+    def set_quad(self, quad_norm: list[list[float]] | None) -> None:
+        self._quad_norm = [[float(p[0]), float(p[1])] for p in quad_norm] if quad_norm and len(quad_norm) == 4 else None
         self.update()
 
     def set_show_grid(self, enabled: bool) -> None:
@@ -93,7 +122,7 @@ class DocumentCanvas(QWidget):
         if self._qimage is None or self._qimage.isNull():
             return QRectF()
         pad_top = 24.0 if self.title else 8.0
-        pad = 12.0
+        pad = 14.0
         avail_w = max(20.0, self.width() - pad * 2)
         avail_h = max(20.0, self.height() - pad_top - pad)
         iw = float(self._qimage.width())
@@ -106,58 +135,46 @@ class DocumentCanvas(QWidget):
         cy = pad_top + avail_h / 2.0 + self._pan_offset.y()
         return QRectF(cx - dw / 2.0, cy - dh / 2.0, dw, dh)
 
-    def _crop_widget_rect(self, img_rect: QRectF) -> QRectF:
-        if self._crop_norm is None or img_rect.isEmpty():
-            return QRectF()
-        nx, ny, nw, nh = self._crop_norm
-        return QRectF(
-            img_rect.x() + nx * img_rect.width(),
-            img_rect.y() + ny * img_rect.height(),
-            nw * img_rect.width(),
-            nh * img_rect.height(),
-        )
+    def _quad_widget_points(self, img_rect: QRectF) -> list[QPointF]:
+        if not self._quad_norm or img_rect.isEmpty():
+            return []
+        return [
+            QPointF(img_rect.x() + p[0] * img_rect.width(), img_rect.y() + p[1] * img_rect.height())
+            for p in self._quad_norm
+        ]
 
-    def _hit_test(self, pos: QPointF, crop_rect: QRectF) -> str | None:
-        if not self.editable_crop or crop_rect.isEmpty():
+    def _hit_test(self, pos: QPointF, img_rect: QRectF) -> object:
+        if not self.editable_quad:
             return None
-        tol = self.HANDLE_PX + 2.0
-        left = abs(pos.x() - crop_rect.left()) <= tol and (crop_rect.top() - tol <= pos.y() <= crop_rect.bottom() + tol)
-        right = abs(pos.x() - crop_rect.right()) <= tol and (crop_rect.top() - tol <= pos.y() <= crop_rect.bottom() + tol)
-        top = abs(pos.y() - crop_rect.top()) <= tol and (crop_rect.left() - tol <= pos.x() <= crop_rect.right() + tol)
-        bottom = abs(pos.y() - crop_rect.bottom()) <= tol and (crop_rect.left() - tol <= pos.x() <= crop_rect.right() + tol)
-
-        if top and left:
-            return "tl"
-        if top and right:
-            return "tr"
-        if bottom and left:
-            return "bl"
-        if bottom and right:
-            return "br"
-        if left:
-            return "l"
-        if right:
-            return "r"
-        if top:
-            return "t"
-        if bottom:
-            return "b"
-        if crop_rect.contains(pos):
+        pts = self._quad_widget_points(img_rect)
+        if len(pts) != 4:
+            return None
+        # 1. Check 4 corner circles first
+        for i, pt in enumerate(pts):
+            if _point_dist(pos, pt) <= self.CORNER_HIT_PX:
+                return ("corner", i)
+        # 2. Check 4 edge midpoints (top=0->1, right=1->2, bottom=2->3, left=3->0)
+        for i in range(4):
+            a = pts[i]
+            b = pts[(i + 1) % 4]
+            mid = QPointF((a.x() + b.x()) * 0.5, (a.y() + b.y()) * 0.5)
+            if _point_dist(pos, mid) <= self.EDGE_HIT_PX + 3.0:
+                return ("edge", i)
+        # 3. Check inside polygon
+        if QPolygonF(pts).containsPoint(pos, Qt.FillRule.OddEvenFill):
             return "move"
         return None
 
-    def _cursor_for_mode(self, mode: str | None) -> Qt.CursorShape:
-        if mode in ("tl", "br"):
-            return Qt.CursorShape.SizeFDiagCursor
-        if mode in ("tr", "bl"):
-            return Qt.CursorShape.SizeBDiagCursor
-        if mode in ("l", "r"):
-            return Qt.CursorShape.SizeHorCursor
-        if mode in ("t", "b"):
-            return Qt.CursorShape.SizeVerCursor
-        if mode == "move":
+    def _cursor_for_target(self, target: object) -> Qt.CursorShape:
+        if isinstance(target, tuple):
+            kind, idx = target
+            if kind == "corner":
+                return Qt.CursorShape.CrossCursor
+            if kind == "edge":
+                return Qt.CursorShape.SizeVerCursor if idx in (0, 2) else Qt.CursorShape.SizeHorCursor
+        if target == "move":
             return Qt.CursorShape.SizeAllCursor
-        if mode == "pan":
+        if target == "pan":
             return Qt.CursorShape.ClosedHandCursor
         return Qt.CursorShape.ArrowCursor
 
@@ -172,16 +189,19 @@ class DocumentCanvas(QWidget):
         title_col = QColor("#334155") if is_light else QColor("#8E9BB0")
         placeholder_col = QColor("#64748B") if is_light else QColor("#6B7485")
         shadow_col = QColor(15, 23, 42, 42) if is_light else QColor(0, 0, 0, 100)
-        dim_col = QColor(15, 23, 42, 78) if is_light else QColor(0, 0, 0, 118)
+        dim_col = QColor(15, 23, 42, 92) if is_light else QColor(0, 0, 0, 132)
 
-        # Theme-aware canvas background + subtle frame border
         p.fillRect(self.rect(), bg_color)
         p.setPen(QPen(border_col, 1))
         p.drawRect(self.rect().adjusted(0, 0, -1, -1))
 
         if self.title:
             p.setPen(title_col)
-            p.drawText(QRectF(10, 4, self.width() - 20, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.title)
+            p.drawText(
+                QRectF(10, 4, self.width() - 20, 18),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                self.title,
+            )
 
         if self._qimage is None or self._qimage.isNull():
             p.setPen(placeholder_col)
@@ -189,11 +209,10 @@ class DocumentCanvas(QWidget):
             return
 
         img_rect = self._image_draw_rect()
-        # Subtle shadow behind document
         p.fillRect(img_rect.translated(3, 3), shadow_col)
         p.drawImage(img_rect, self._qimage)
 
-        # Alignment grid overlay (helps inspect horizontal straightness)
+        # Alignment grid overlay
         if self._show_grid:
             grid_pen = QPen(QColor(37, 99, 235, 95) if is_light else QColor(80, 175, 255, 85), 1, Qt.PenStyle.DashLine)
             p.setPen(grid_pen)
@@ -205,39 +224,46 @@ class DocumentCanvas(QWidget):
                 gy = img_rect.top() + img_rect.height() * (j / rows)
                 p.drawLine(QPointF(img_rect.left(), gy), QPointF(img_rect.right(), gy))
 
-        # Crop box overlay
-        if self._crop_norm is not None:
-            cr = self._crop_widget_rect(img_rect)
-            # Dim outside crop region
-            p.fillRect(QRectF(img_rect.left(), img_rect.top(), img_rect.width(), max(0.0, cr.top() - img_rect.top())), dim_col)
-            p.fillRect(QRectF(img_rect.left(), cr.bottom(), img_rect.width(), max(0.0, img_rect.bottom() - cr.bottom())), dim_col)
-            p.fillRect(QRectF(img_rect.left(), cr.top(), max(0.0, cr.left() - img_rect.left()), cr.height()), dim_col)
-            p.fillRect(QRectF(cr.right(), cr.top(), max(0.0, img_rect.right() - cr.right()), cr.height()), dim_col)
+        # 4-corner trapezoid overlay (works for any convex polygon!)
+        pts = self._quad_widget_points(img_rect)
+        if len(pts) == 4:
+            poly = QPolygonF(pts)
+            outer_path = QPainterPath()
+            outer_path.addRect(img_rect)
+            inner_path = QPainterPath()
+            inner_path.addPolygon(poly)
+            inner_path.closeSubpath()
+            mask_path = outer_path.subtracted(inner_path)
+            p.fillPath(mask_path, dim_col)
 
-            # Frame border
-            border_color = QColor("#38BDF8") if self.editable_crop else QColor("#22C55E")
-            p.setPen(QPen(border_color, 2))
+            edge_color = QColor("#0284C7") if is_light else QColor("#38BDF8")
+            p.setPen(QPen(edge_color, 2.2))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRect(cr)
+            p.drawPolygon(poly)
 
-            if self.editable_crop:
-                hs = 6.0
-                handle_brush = QBrush(QColor("#FFFFFF"))
-                handle_pen = QPen(QColor("#0284C7"), 2)
-                p.setBrush(handle_brush)
-                p.setPen(handle_pen)
-                points = [
-                    QPointF(cr.left(), cr.top()),
-                    QPointF(cr.center().x(), cr.top()),
-                    QPointF(cr.right(), cr.top()),
-                    QPointF(cr.right(), cr.center().y()),
-                    QPointF(cr.right(), cr.bottom()),
-                    QPointF(cr.center().x(), cr.bottom()),
-                    QPointF(cr.left(), cr.bottom()),
-                    QPointF(cr.left(), cr.center().y()),
-                ]
-                for pt in points:
-                    p.drawRect(QRectF(pt.x() - hs / 2, pt.y() - hs / 2, hs, hs))
+            if self.editable_quad:
+                # 4 midpoint edge handles (move edge cleanly)
+                for i in range(4):
+                    a = pts[i]
+                    b = pts[(i + 1) % 4]
+                    mid = QPointF((a.x() + b.x()) * 0.5, (a.y() + b.y()) * 0.5)
+                    hovered = self._hover_target == ("edge", i) or self._drag_mode == ("edge", i)
+                    hs = 8.0 if hovered else 6.0
+                    p.setBrush(QBrush(QColor("#38BDF8") if hovered else QColor("#FFFFFF")))
+                    p.setPen(QPen(QColor("#0284C7"), 1.8))
+                    p.drawRect(QRectF(mid.x() - hs / 2, mid.y() - hs / 2, hs, hs))
+
+                # 4 prominent circular corner handles (drag to form trapezoid)
+                font = QFont(self.font())
+                font.setPointSize(8)
+                font.setBold(True)
+                p.setFont(font)
+                for i, pt in enumerate(pts):
+                    hovered = self._hover_target == ("corner", i) or self._drag_mode == ("corner", i)
+                    rad = 9.0 if hovered else 7.0
+                    p.setBrush(QBrush(QColor("#0EA5E9") if hovered else QColor("#FFFFFF")))
+                    p.setPen(QPen(QColor("#0369A1"), 2.2))
+                    p.drawEllipse(pt, rad, rad)
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
         if self._qimage is None:
@@ -256,27 +282,26 @@ class DocumentCanvas(QWidget):
             return
         pos = event.position()
         img_rect = self._image_draw_rect()
-        cr = self._crop_widget_rect(img_rect)
 
         if event.button() == Qt.MouseButton.MiddleButton:
             self._drag_mode = "pan"
             self._drag_start_pos = pos
             self._drag_start_pan = QPointF(self._pan_offset)
-            self.setCursor(self._cursor_for_mode("pan"))
+            self.setCursor(self._cursor_for_target("pan"))
             return
 
         if event.button() == Qt.MouseButton.LeftButton:
-            hit = self._hit_test(pos, cr)
-            if hit is not None and self._crop_norm is not None:
+            hit = self._hit_test(pos, img_rect)
+            if hit is not None and self._quad_norm is not None:
                 self._drag_mode = hit
                 self._drag_start_pos = pos
-                self._drag_start_crop = self._crop_norm
-                self.setCursor(self._cursor_for_mode(hit))
+                self._drag_start_quad = [[p[0], p[1]] for p in self._quad_norm]
+                self.setCursor(self._cursor_for_target(hit))
             else:
                 self._drag_mode = "pan"
                 self._drag_start_pos = pos
                 self._drag_start_pan = QPointF(self._pan_offset)
-                self.setCursor(self._cursor_for_mode("pan"))
+                self.setCursor(self._cursor_for_target("pan"))
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self._qimage is None:
@@ -285,8 +310,11 @@ class DocumentCanvas(QWidget):
         img_rect = self._image_draw_rect()
 
         if self._drag_mode is None:
-            hit = self._hit_test(pos, self._crop_widget_rect(img_rect))
-            self.setCursor(self._cursor_for_mode(hit))
+            hit = self._hit_test(pos, img_rect)
+            if hit != self._hover_target:
+                self._hover_target = hit
+                self.update()
+            self.setCursor(self._cursor_for_target(hit))
             return
 
         if self._drag_mode == "pan":
@@ -295,46 +323,48 @@ class DocumentCanvas(QWidget):
             self.update()
             return
 
-        if self._drag_start_crop is None or img_rect.width() < 2 or img_rect.height() < 2:
+        if self._drag_start_quad is None or img_rect.width() < 2 or img_rect.height() < 2:
             return
 
         dx = (pos.x() - self._drag_start_pos.x()) / img_rect.width()
         dy = (pos.y() - self._drag_start_pos.y()) / img_rect.height()
-        x1, y1, w, h = self._drag_start_crop
-        x2, y2 = x1 + w, y1 + h
-        m = self.MIN_CROP_NORM
+        cand = [[p[0], p[1]] for p in self._drag_start_quad]
 
         if self._drag_mode == "move":
-            nx1 = max(0.0, min(1.0 - w, x1 + dx))
-            ny1 = max(0.0, min(1.0 - h, y1 + dy))
-            new_crop = (nx1, ny1, w, h)
-        else:
-            if "l" in self._drag_mode:
-                x1 = max(0.0, min(x2 - m, x1 + dx))
-            if "r" in self._drag_mode:
-                x2 = min(1.0, max(x1 + m, x2 + dx))
-            if "t" in self._drag_mode:
-                y1 = max(0.0, min(y2 - m, y1 + dy))
-            if "b" in self._drag_mode:
-                y2 = min(1.0, max(y1 + m, y2 + dy))
-            new_crop = (x1, y1, x2 - x1, y2 - y1)
+            xs = [p[0] for p in cand]
+            ys = [p[1] for p in cand]
+            dx_c = max(-min(xs), min(1.0 - max(xs), dx))
+            dy_c = max(-min(ys), min(1.0 - max(ys), dy))
+            cand = [[p[0] + dx_c, p[1] + dy_c] for p in cand]
+        elif isinstance(self._drag_mode, tuple):
+            kind, idx = self._drag_mode
+            if kind == "corner":
+                cand[idx][0] = max(0.0, min(1.0, cand[idx][0] + dx))
+                cand[idx][1] = max(0.0, min(1.0, cand[idx][1] + dy))
+            elif kind == "edge":
+                i1, i2 = idx, (idx + 1) % 4
+                cand[i1][0] = max(0.0, min(1.0, cand[i1][0] + dx))
+                cand[i1][1] = max(0.0, min(1.0, cand[i1][1] + dy))
+                cand[i2][0] = max(0.0, min(1.0, cand[i2][0] + dx))
+                cand[i2][1] = max(0.0, min(1.0, cand[i2][1] + dy))
 
-        self._crop_norm = new_crop
-        self.cropBoxChanged.emit(*new_crop)
-        self.update()
+        if _is_valid_convex_quad(cand):
+            self._quad_norm = cand
+            self.quadChanged.emit([[p[0], p[1]] for p in cand])
+            self.update()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if self._drag_mode and self._drag_mode != "pan" and self._crop_norm is not None:
-            self.cropBoxCommitted.emit(*self._crop_norm)
+        if self._drag_mode and self._drag_mode != "pan" and self._quad_norm is not None:
+            self.quadCommitted.emit([[p[0], p[1]] for p in self._quad_norm])
         self._drag_mode = None
         self.setCursor(Qt.CursorShape.ArrowCursor)
 
 
 class DualPreviewWidget(QWidget):
-    """Center workspace widget with mode switch: До/После | Редактор рамки | Результат."""
+    """Center workspace widget with mode switch: До/После | Редактор трапеции | Результат."""
 
-    cropBoxChanged = Signal(float, float, float, float)
-    cropBoxCommitted = Signal(float, float, float, float)
+    quadChanged = Signal(object)
+    quadCommitted = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -354,7 +384,7 @@ class DualPreviewWidget(QWidget):
         self.btn_mode_dual.setCheckable(True)
         self.btn_mode_dual.setChecked(True)
 
-        self.btn_mode_crop = QPushButton("Редактор рамки")
+        self.btn_mode_crop = QPushButton("Редактор краёв")
         self.btn_mode_crop.setObjectName("tabBtn")
         self.btn_mode_crop.setCheckable(True)
 
@@ -398,12 +428,12 @@ class DualPreviewWidget(QWidget):
         layout.addLayout(bar)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.canvas_aligned = DocumentCanvas("Выровненный оригинал (тяните края рамки)", editable_crop=True)
-        self.canvas_result = DocumentCanvas("Готовый результат", editable_crop=False)
+        self.canvas_aligned = DocumentCanvas("Оригинал (тяните 4 угла — трапеция)", editable_quad=True)
+        self.canvas_result = DocumentCanvas("Готовый результат", editable_quad=False)
         self.canvas_result.set_placeholder("Результат обработки появится здесь")
 
-        self.canvas_aligned.cropBoxChanged.connect(self.cropBoxChanged.emit)
-        self.canvas_aligned.cropBoxCommitted.connect(self.cropBoxCommitted.emit)
+        self.canvas_aligned.quadChanged.connect(self.quadChanged.emit)
+        self.canvas_aligned.quadCommitted.connect(self.quadCommitted.emit)
 
         self.splitter.addWidget(self.canvas_aligned)
         self.splitter.addWidget(self.canvas_result)
@@ -449,13 +479,13 @@ class DualPreviewWidget(QWidget):
 
     def set_images(
         self,
-        aligned_bgr: np.ndarray | None,
+        source_bgr: np.ndarray | None,
         output_bgr: np.ndarray | None,
-        crop_norm: tuple[float, float, float, float] | None,
+        quad_norm: list[list[float]] | None,
         meta_text: str = "",
         reset_view: bool = False,
     ) -> None:
-        self.canvas_aligned.set_image(aligned_bgr, reset_view=reset_view)
-        self.canvas_aligned.set_crop_box(crop_norm)
+        self.canvas_aligned.set_image(source_bgr, reset_view=reset_view)
+        self.canvas_aligned.set_quad(quad_norm)
         self.canvas_result.set_image(output_bgr, reset_view=reset_view)
         self.lbl_meta.setText(meta_text)

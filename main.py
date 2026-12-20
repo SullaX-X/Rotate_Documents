@@ -134,6 +134,31 @@ def _run_self_test(report_path: str | None = None) -> int:
     except Exception as exc:
         record_check("sheet_detector", False, f"SheetDetector error: {exc}")
 
+    # 3c. DocAligner FastViT-SA24 4-corner trapezoid AI check
+    try:
+        from app.engine.docaligner_ai import DocAlignerAI, detect_document_quad, warp_perspective_quad
+
+        da = DocAlignerAI.shared()
+        if not da.available:
+            record_check("docaligner_ai", False, da.load_error or "DocAligner model unavailable")
+        else:
+            # Draw synthetic tilted trapezoid document on gray flatbed background
+            scene = np.full((900, 720, 3), 130, dtype=np.uint8)
+            trap = np.array([[100, 90], [600, 120], [635, 810], [75, 790]], dtype=np.int32)
+            cv2.fillConvexPoly(scene, trap, (250, 250, 250))
+            for y in range(200, 710, 48):
+                cv2.line(scene, (150, y), (560, y + 10), (45, 45, 45), 6)
+            qdet = detect_document_quad(scene, remove_spine=False, use_ai=True)
+            warped = warp_perspective_quad(scene, qdet.quad_px)
+            ok = warped is not None and warped.shape[0] > 300 and warped.shape[1] > 250
+            record_check(
+                "docaligner_ai",
+                ok,
+                f"source={qdet.source}, conf={qdet.confidence:.3f}, warped_shape={warped.shape}",
+            )
+    except Exception as exc:
+        record_check("docaligner_ai", False, f"DocAligner error: {exc}")
+
     # 4. ScanTailor CLI check (required on Windows; optional on macOS/Linux)
     require_st = sys.platform == "win32"
     try:

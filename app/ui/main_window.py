@@ -55,7 +55,12 @@ from app.engine.batch_runner import (
     BatchProgress,
     discover_image_files,
 )
-from app.engine.io_utils import ensure_output_path, read_image
+from app.engine.docaligner_ai import (
+    full_page_quad_norm,
+    quad_norm_to_px,
+    warp_perspective_quad,
+)
+from app.engine.io_utils import ensure_output_path, read_image, rotate_90_cw
 from app.engine.pipeline import DocumentPipeline, PreviewResult
 from app.models import DocStatus, DocumentRecord
 from app.ui.interactive_canvas import DualPreviewWidget
@@ -309,8 +314,8 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.review_banner)
 
         self.preview_widget = DualPreviewWidget()
-        self.preview_widget.cropBoxChanged.connect(self._on_canvas_crop_changed)
-        self.preview_widget.cropBoxCommitted.connect(self._on_canvas_crop_committed)
+        self.preview_widget.quadChanged.connect(self._on_canvas_quad_changed)
+        self.preview_widget.quadCommitted.connect(self._on_canvas_quad_committed)
         lay.addWidget(self.preview_widget, 1)
 
         return panel
@@ -347,8 +352,8 @@ class MainWindow(QMainWindow):
         self.chk_ai.toggled.connect(self._on_setting_changed)
         bform.addRow(self.chk_ai)
 
-        self.chk_sheet_extract = QCheckBox("Вырезать лист с планшета")
-        self.chk_sheet_extract.setToolTip("Автоматически убирает серую крышку сканера и левый корешок папки")
+        self.chk_sheet_extract = QCheckBox("Автообрезка ИИ (трапеция + корешок)")
+        self.chk_sheet_extract.setToolTip("Локальная нейросеть находит 4 угла листа (в т.ч. трапеции), крышку сканера и корешок папки")
         self.chk_sheet_extract.toggled.connect(self._on_setting_changed)
         bform.addRow(self.chk_sheet_extract)
 
@@ -1033,13 +1038,13 @@ class MainWindow(QMainWindow):
     def _on_preview_done(self, seq_id: int, res: PreviewResult, reset_view: bool) -> None:
         if seq_id != self._preview_seq:
             return
-        self._cached_aligned_bgr = res.aligned_bgr
+        self._cached_aligned_bgr = res.source_bgr
         oh, ow = res.output_bgr.shape[:2]
         meta = f"{ow}×{oh} • {res.record.processing_ms:.0f} мс"
         self.preview_widget.set_images(
-            aligned_bgr=res.aligned_bgr,
+            source_bgr=res.source_bgr,
             output_bgr=res.output_bgr,
-            crop_norm=res.crop_box_norm,
+            quad_norm=res.quad_norm,
             meta_text=meta,
             reset_view=reset_view,
         )
@@ -1081,10 +1086,8 @@ class MainWindow(QMainWindow):
             return
         base = rec.effective_rotation_90()
         rec.overrides.rotation_90 = (base + delta_cw) % 360
-        # Reset crop box because aspect ratio flipped
-        if delta_cw % 180 != 0:
-            rec.overrides.crop_box_norm = None
-        self._schedule_preview(delay_ms=0, force_fast=True, reset_view=True)
+        # 4-corner quad lives in original source coords before rotation, so it stays intact!
+        self._schedule_preview(delay_ms=0, force_fast=True, reset_view=False)
 
     def action_reset_angle_auto(self) -> None:
         rec = self._current_record()
@@ -1098,6 +1101,7 @@ class MainWindow(QMainWindow):
         if rec is None:
             return
         rec.overrides.disable_crop = False
+        rec.overrides.quad_norm = None
         rec.overrides.crop_box_norm = None
         self._schedule_preview(delay_ms=0, force_fast=True)
 
@@ -1106,6 +1110,7 @@ class MainWindow(QMainWindow):
         if rec is None:
             return
         rec.overrides.disable_crop = True
+        rec.overrides.quad_norm = full_page_quad_norm()
         rec.overrides.crop_box_norm = (0.0, 0.0, 1.0, 1.0)
         self._schedule_preview(delay_ms=0, force_fast=True)
 
@@ -1116,27 +1121,25 @@ class MainWindow(QMainWindow):
         rec.overrides.clear()
         self._schedule_preview(delay_ms=0, force_fast=True, reset_view=True)
 
-    def _on_canvas_crop_changed(self, x: float, y: float, w: float, h: float) -> None:
-        if self._cached_aligned_bgr is None:
+    def _on_canvas_quad_changed(self, quad_norm: list[list[float]]) -> None:
+        if self._cached_source_bgr is None or not quad_norm or len(quad_norm) != 4:
             return
-        ah, aw = self._cached_aligned_bgr.shape[:2]
-        x1 = max(0, min(aw - 1, int(round(x * aw))))
-        y1 = max(0, min(ah - 1, int(round(y * ah))))
-        x2 = max(x1 + 1, min(aw, int(round((x + w) * aw))))
-        y2 = max(y1 + 1, min(ah, int(round((y + h) * ah))))
-        cropped = self._cached_aligned_bgr[y1:y2, x1:x2]
+        sh, sw = self._cached_source_bgr.shape[:2]
+        quad_px = quad_norm_to_px(quad_norm, sw, sh)
+        warped = warp_perspective_quad(self._cached_source_bgr, quad_px)
         rec = self._current_record()
+        if rec is not None:
+            warped = rotate_90_cw(warped, rec.effective_rotation_90())
         eff_color = (rec.overrides.color_mode if rec else None) or self.settings.color_mode
-        # Live fast crop preview (full color filter applied on release)
-        out_live = cropped if eff_color == ColorMode.NATURAL else self.pipeline.opencv.apply_color_mode(cropped, eff_color)
+        out_live = warped if eff_color == ColorMode.NATURAL else self.pipeline.opencv.apply_color_mode(warped, eff_color)
         self.preview_widget.canvas_result.set_image(out_live, reset_view=False)
 
-    def _on_canvas_crop_committed(self, x: float, y: float, w: float, h: float) -> None:
+    def _on_canvas_quad_committed(self, quad_norm: list[list[float]]) -> None:
         rec = self._current_record()
-        if rec is None:
+        if rec is None or not quad_norm or len(quad_norm) != 4:
             return
         rec.overrides.disable_crop = False
-        rec.overrides.crop_box_norm = (x, y, w, h)
+        rec.overrides.quad_norm = [[float(p[0]), float(p[1])] for p in quad_norm]
         self._schedule_preview(delay_ms=40, force_fast=True)
 
     # ---------------- Navigation & Save ----------------

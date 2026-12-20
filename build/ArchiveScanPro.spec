@@ -30,6 +30,13 @@ binaries += ort_bins
 hiddenimports += ort_hidden
 
 # Bundle PySide6 core/gui/widgets only via normal analysis + keep Qt tidy
+# Bundle local ONNX models (DocAligner FastViT-SA24 ~79 MB) if present
+models_dir = ROOT / "models"
+if models_dir.is_dir():
+    for f in models_dir.glob("*.onnx"):
+        if f.is_file():
+            datas.append((str(f), "models"))
+
 # Bundle ScanTailor CLI + all DLLs/plugins recursively if present
 st_dir = ROOT / "bin" / "scantailor"
 if st_dir.is_dir():

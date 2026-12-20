@@ -1,3 +1,6 @@
+# Local downloaded ONNX models (fetched automatically during build)
+models/*.onnx
+
 # Local user documents and sensitive folders (NEVER commit)
 Rotate image/
 NEW/

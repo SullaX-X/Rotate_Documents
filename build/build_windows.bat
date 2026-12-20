@@ -27,10 +27,14 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt pyinstaller
 if errorlevel 1 exit /b 1
 
-echo [3/4] Проверяем scantailor-cli.exe и библиотеки Qt4/libtiff...
+echo [3/5] Проверяем/скачиваем локальную нейросеть DocAligner (FastViT-SA24)...
+python tools\download_models.py
+if errorlevel 1 exit /b 1
+
+echo [4/5] Проверяем scantailor-cli.exe и библиотеки Qt4/libtiff...
 python tools\extract_scantailor_dlls.py
 
-echo [4/4] Собираем ArchiveScanPro.exe...
+echo [5/5] Собираем ArchiveScanPro.exe...
 if exist "dist\ArchiveScanPro" rmdir /s /q "dist\ArchiveScanPro"
 pyinstaller --noconfirm --clean build\ArchiveScanPro.spec
 if errorlevel 1 (

@@ -27,6 +27,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
+      - name: Download and verify DocAligner FastViT-SA24 ONNX model
+        run: python tools/download_models.py
+
       - name: Extract ScanTailor CLI + all DLLs
         shell: pwsh
         run: |
@@ -121,10 +124,12 @@ jobs:
           Всё включено в один архив — **интернет и установка Python не требуются**.
 
           ### Состав комплекта (всё из коробки)
-          - **ArchiveScanPro** (`PySide6` GUI, тёмная и светлая темы, Drag & Drop)
-          - **Локальный ИИ ориентации** (`rapid_orientation.onnx`, CPU, `0°/90°/180°/270°` + уверенность)
+          - **ArchiveScanPro** (`PySide6` GUI, тёмная и светлая темы, Drag & Drop, **интерактивная рамка с 4 углами для трапеций**)
+          - **Нейросеть границ и трапеций** (`DocAligner FastViT-SA24` ONNX, ~79 МБ, CPU — выравнивает перспективу и наклоны)
+          - **Локальный ИИ ориентации** (`rapid_orientation.onnx`, ~7 МБ, CPU — 3-зонный анализ `0°/90°/180°/270°` + уверенность)
+          - **Детектор крышки сканера и корешка папки** (`FlatbedSheetDetector`)
           - **ScanTailor CLI** + все необходимые библиотеки (`Qt*4.dll`, `libtiff.dll`, `libz.dll`, `libpng.dll`, `libjpeg.dll`, `imageformats/`)
-          - **Встроенный OpenCV-движок** (выравнивание наклона, умная обрезка, 3 цветовых режима)
+          - **Встроенный OpenCV-движок** (остаточное выравнивание, 3 цветовых режима)
           - **Lossless-сборка PDF** (`img2pdf`)
 
           ### Как запустить
