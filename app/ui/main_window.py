@@ -165,7 +165,7 @@ class MainWindow(QMainWindow):
         self.main_splitter.setStretchFactor(0, 0)
         self.main_splitter.setStretchFactor(1, 1)
         self.main_splitter.setStretchFactor(2, 0)
-        self.main_splitter.setSizes([290, 780, 320])
+        self.main_splitter.setSizes([305, 725, 350])
 
         center_layout.addWidget(self.main_splitter)
         outer.addWidget(center_wrap, 1)
@@ -186,25 +186,11 @@ class MainWindow(QMainWindow):
         lay.addSpacing(8)
 
         self.btn_open_folder = QPushButton("Открыть папку")
+        self.btn_open_folder.setToolTip("Открыть папку со сканами (или перетащите её прямо в окно)")
         self.btn_open_folder.clicked.connect(self.action_open_folder)
         lay.addWidget(self.btn_open_folder)
 
-        self.btn_open_files = QPushButton("Выбрать файлы")
-        self.btn_open_files.clicked.connect(self.action_open_files)
-        lay.addWidget(self.btn_open_files)
-
-        self.btn_out_dir = QPushButton("Папка вывода")
-        self.btn_out_dir.setToolTip(self.output_dir)
-        self.btn_out_dir.clicked.connect(self.action_select_output_dir)
-        lay.addWidget(self.btn_out_dir)
-
-        self.btn_reveal_out = QPushButton("Открыть вывод")
-        self.btn_reveal_out.clicked.connect(self.action_open_output_dir)
-        lay.addWidget(self.btn_reveal_out)
-
-        lay.addStretch(1)
-
-        self.btn_batch_start = QPushButton("Запустить пакет")
+        self.btn_batch_start = QPushButton("▶ Обработать всё")
         self.btn_batch_start.setObjectName("primaryBtn")
         self.btn_batch_start.clicked.connect(self.action_start_batch)
         lay.addWidget(self.btn_batch_start)
@@ -232,6 +218,13 @@ class MainWindow(QMainWindow):
         self.btn_pdf.setMenu(pdf_menu)
         lay.addWidget(self.btn_pdf)
 
+        self.btn_reveal_out = QPushButton("Открыть вывод")
+        self.btn_reveal_out.setToolTip(self.output_dir)
+        self.btn_reveal_out.clicked.connect(self.action_open_output_dir)
+        lay.addWidget(self.btn_reveal_out)
+
+        lay.addStretch(1)
+
         self.lbl_engine_pill = QLabel("Проверка движка…")
         self.lbl_engine_pill.setObjectName("enginePillFallback")
         lay.addWidget(self.lbl_engine_pill)
@@ -246,7 +239,7 @@ class MainWindow(QMainWindow):
     def _build_left_panel(self) -> QWidget:
         panel = QWidget()
         panel.setObjectName("leftPanel")
-        panel.setMinimumWidth(240)
+        panel.setMinimumWidth(280)
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
@@ -262,10 +255,10 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.txt_search)
 
         tabs_row = QHBoxLayout()
-        tabs_row.setSpacing(4)
+        tabs_row.setSpacing(3)
         self.btn_flt_all = QPushButton("Все (0)")
-        self.btn_flt_review = QPushButton("Проверка (0)")
-        self.btn_flt_ok = QPushButton("Готово (0)")
+        self.btn_flt_review = QPushButton("Пров. (0)")
+        self.btn_flt_ok = QPushButton("Ок (0)")
         self.btn_flt_err = QPushButton("Ош. (0)")
 
         for btn, key in (
@@ -276,6 +269,7 @@ class MainWindow(QMainWindow):
         ):
             btn.setObjectName("tabBtn")
             btn.setCheckable(True)
+            btn.setStyleSheet("padding: 4px 5px; font-size: 11px;")
             btn.clicked.connect(lambda _chk=False, k=key: self._set_filter(k))
             tabs_row.addWidget(btn)
         self.btn_flt_all.setChecked(True)
@@ -324,21 +318,125 @@ class MainWindow(QMainWindow):
     def _build_right_panel(self) -> QWidget:
         panel = QWidget()
         panel.setObjectName("rightPanel")
-        panel.setMinimumWidth(285)
+        panel.setMinimumWidth(342)
         outer = QVBoxLayout(panel)
         outer.setContentsMargins(8, 8, 8, 8)
         outer.setSpacing(8)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         content = QWidget()
         clay = QVBoxLayout(content)
-        clay.setContentsMargins(2, 0, 4, 4)
+        clay.setContentsMargins(2, 0, 12, 4)
         clay.setSpacing(8)
 
-        # Group 1: Pipeline settings
-        grp_cfg = QGroupBox("Настройки обработки")
-        form = QFormLayout(grp_cfg)
+        # Group 1: Simple everyday settings (calm, minimal)
+        grp_basic = QGroupBox("Основные настройки")
+        bform = QFormLayout(grp_basic)
+        bform.setSpacing(8)
+        bform.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+
+        self.cmb_color = QComboBox()
+        for cm in ColorMode:
+            self.cmb_color.addItem(cm.label, cm.value)
+        self.cmb_color.currentIndexChanged.connect(self._on_setting_changed)
+        bform.addRow("Цвет / фон:", self.cmb_color)
+
+        self.chk_ai = QCheckBox("Автоповорот (локальный ИИ)")
+        self.chk_ai.toggled.connect(self._on_setting_changed)
+        bform.addRow(self.chk_ai)
+
+        self.chk_sheet_extract = QCheckBox("Вырезать лист с планшета")
+        self.chk_sheet_extract.setToolTip("Автоматически убирает серую крышку сканера и левый корешок папки")
+        self.chk_sheet_extract.toggled.connect(self._on_setting_changed)
+        bform.addRow(self.chk_sheet_extract)
+
+        clay.addWidget(grp_basic)
+
+        # Group 2: Manual page overrides
+        grp_man = QGroupBox("Правка страницы")
+        mlay = QVBoxLayout(grp_man)
+        mlay.setSpacing(7)
+
+        rot_row = QHBoxLayout()
+        rot_row.setSpacing(5)
+        self.btn_rot_ccw = QPushButton("↺ -90°")
+        self.btn_rot_ccw.setStyleSheet("padding: 6px 6px;")
+        self.btn_rot_ccw.setToolTip("Повернуть влево (Q)")
+        self.btn_rot_ccw.clicked.connect(lambda: self.action_rotate_step(-90))
+        self.btn_rot_cw = QPushButton("↻ +90°")
+        self.btn_rot_cw.setStyleSheet("padding: 6px 6px;")
+        self.btn_rot_cw.setToolTip("Повернуть вправо (E)")
+        self.btn_rot_cw.clicked.connect(lambda: self.action_rotate_step(90))
+        self.btn_rot_180 = QPushButton("180°")
+        self.btn_rot_180.setStyleSheet("padding: 6px 6px;")
+        self.btn_rot_180.setToolTip("Перевернуть (R)")
+        self.btn_rot_180.clicked.connect(lambda: self.action_rotate_step(180))
+        rot_row.addWidget(self.btn_rot_ccw)
+        rot_row.addWidget(self.btn_rot_cw)
+        rot_row.addWidget(self.btn_rot_180)
+        mlay.addLayout(rot_row)
+
+        angle_hdr = QHBoxLayout()
+        angle_hdr.setSpacing(5)
+        angle_hdr.addWidget(QLabel("Угол:"))
+        self.spin_angle = QDoubleSpinBox()
+        self.spin_angle.setRange(-25.0, 25.0)
+        self.spin_angle.setSingleStep(0.1)
+        self.spin_angle.setDecimals(1)
+        self.spin_angle.setSuffix("°")
+        self.spin_angle.valueChanged.connect(self._on_angle_spin_changed)
+        angle_hdr.addWidget(self.spin_angle, 1)
+        self.btn_auto_angle = QPushButton("Авто")
+        self.btn_auto_angle.setStyleSheet("padding: 5px 10px;")
+        self.btn_auto_angle.clicked.connect(self.action_reset_angle_auto)
+        angle_hdr.addWidget(self.btn_auto_angle)
+        mlay.addLayout(angle_hdr)
+
+        self.slider_angle = QSlider(Qt.Orientation.Horizontal)
+        self.slider_angle.setRange(-250, 250)  # tenths of a degree
+        self.slider_angle.valueChanged.connect(self._on_angle_slider_changed)
+        mlay.addWidget(self.slider_angle)
+
+        crop_row = QHBoxLayout()
+        crop_row.setSpacing(5)
+        self.btn_auto_crop = QPushButton("Авто-рамка")
+        self.btn_auto_crop.setStyleSheet("padding: 6px 6px;")
+        self.btn_auto_crop.clicked.connect(self.action_auto_crop)
+        self.btn_full_page = QPushButton("Вся стр.")
+        self.btn_full_page.setStyleSheet("padding: 6px 6px;")
+        self.btn_full_page.setToolTip("Оставить всю исходную страницу без обрезки")
+        self.btn_full_page.clicked.connect(self.action_full_page)
+        self.btn_reset_page = QPushButton("Сброс")
+        self.btn_reset_page.setStyleSheet("padding: 6px 6px;")
+        self.btn_reset_page.setToolTip("Сбросить все ручные правки текущей страницы")
+        self.btn_reset_page.clicked.connect(self.action_reset_overrides)
+        crop_row.addWidget(self.btn_auto_crop)
+        crop_row.addWidget(self.btn_full_page)
+        crop_row.addWidget(self.btn_reset_page)
+        mlay.addLayout(crop_row)
+
+        self.lbl_page_info = QLabel("Файл не выбран")
+        self.lbl_page_info.setObjectName("sectionHint")
+        self.lbl_page_info.setWordWrap(True)
+        mlay.addWidget(self.lbl_page_info)
+
+        clay.addWidget(grp_man)
+
+        # Group 3: Collapsible advanced settings (collapsed by default so UI stays clean)
+        self.btn_toggle_adv = QPushButton("▸ Расширенные настройки")
+        self.btn_toggle_adv.setObjectName("collapseBtn")
+        self.btn_toggle_adv.setCheckable(True)
+        self.btn_toggle_adv.setChecked(False)
+        self.btn_toggle_adv.toggled.connect(self._on_toggle_advanced)
+        clay.addWidget(self.btn_toggle_adv)
+
+        self.adv_panel = QGroupBox("")
+        self.adv_panel.setVisible(False)
+        adv_outer = QVBoxLayout(self.adv_panel)
+        adv_outer.setSpacing(8)
+        form = QFormLayout()
         form.setSpacing(7)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
 
@@ -347,12 +445,6 @@ class MainWindow(QMainWindow):
             self.cmb_engine.addItem(em.label, em.value)
         self.cmb_engine.currentIndexChanged.connect(self._on_setting_changed)
         form.addRow("Движок:", self.cmb_engine)
-
-        self.cmb_color = QComboBox()
-        for cm in ColorMode:
-            self.cmb_color.addItem(cm.label, cm.value)
-        self.cmb_color.currentIndexChanged.connect(self._on_setting_changed)
-        form.addRow("Цвет / фон:", self.cmb_color)
 
         self.cmb_sensitivity = QComboBox()
         for cs in ContentSensitivity:
@@ -379,16 +471,16 @@ class MainWindow(QMainWindow):
         self.cmb_format.currentIndexChanged.connect(self._on_setting_changed)
         form.addRow("Формат:", self.cmb_format)
 
-        self.chk_ai = QCheckBox("Автоповорот ИИ (0°/90°/180°/270°)")
-        self.chk_ai.toggled.connect(self._on_setting_changed)
-        form.addRow(self.chk_ai)
-
         self.spin_ai_conf = QSpinBox()
         self.spin_ai_conf.setRange(40, 99)
         self.spin_ai_conf.setSuffix(" %")
         self.spin_ai_conf.setToolTip("Документы с уверенностью ИИ ниже порога попадут в «На проверку»")
         self.spin_ai_conf.valueChanged.connect(self._on_setting_changed)
         form.addRow("Порог ИИ:", self.spin_ai_conf)
+
+        self.chk_remove_spine = QCheckBox("Убирать корешок папки")
+        self.chk_remove_spine.toggled.connect(self._on_setting_changed)
+        form.addRow(self.chk_remove_spine)
 
         self.chk_deskew = QCheckBox("Автовыравнивание наклона")
         self.chk_deskew.toggled.connect(self._on_setting_changed)
@@ -408,81 +500,36 @@ class MainWindow(QMainWindow):
         self.spin_workers.valueChanged.connect(self._on_setting_changed)
         form.addRow("Потоков:", self.spin_workers)
 
-        clay.addWidget(grp_cfg)
+        adv_outer.addLayout(form)
 
-        # Group 2: Manual page overrides
-        grp_man = QGroupBox("Ручная правка страницы")
-        mlay = QVBoxLayout(grp_man)
-        mlay.setSpacing(7)
-
-        rot_row = QHBoxLayout()
-        self.btn_rot_ccw = QPushButton("↺ -90° (Q)")
-        self.btn_rot_ccw.clicked.connect(lambda: self.action_rotate_step(-90))
-        self.btn_rot_cw = QPushButton("↻ +90° (E)")
-        self.btn_rot_cw.clicked.connect(lambda: self.action_rotate_step(90))
-        self.btn_rot_180 = QPushButton("180° (R)")
-        self.btn_rot_180.clicked.connect(lambda: self.action_rotate_step(180))
-        rot_row.addWidget(self.btn_rot_ccw)
-        rot_row.addWidget(self.btn_rot_cw)
-        rot_row.addWidget(self.btn_rot_180)
-        mlay.addLayout(rot_row)
-
-        angle_hdr = QHBoxLayout()
-        angle_hdr.addWidget(QLabel("Точный угол:"))
-        self.spin_angle = QDoubleSpinBox()
-        self.spin_angle.setRange(-25.0, 25.0)
-        self.spin_angle.setSingleStep(0.1)
-        self.spin_angle.setDecimals(1)
-        self.spin_angle.setSuffix("°")
-        self.spin_angle.valueChanged.connect(self._on_angle_spin_changed)
-        angle_hdr.addWidget(self.spin_angle)
-        self.btn_auto_angle = QPushButton("Авто")
-        self.btn_auto_angle.clicked.connect(self.action_reset_angle_auto)
-        angle_hdr.addWidget(self.btn_auto_angle)
-        mlay.addLayout(angle_hdr)
-
-        self.slider_angle = QSlider(Qt.Orientation.Horizontal)
-        self.slider_angle.setRange(-250, 250)  # tenths of a degree
-        self.slider_angle.valueChanged.connect(self._on_angle_slider_changed)
-        mlay.addWidget(self.slider_angle)
-
-        crop_row = QHBoxLayout()
-        self.btn_auto_crop = QPushButton("Авто-рамка")
-        self.btn_auto_crop.clicked.connect(self.action_auto_crop)
-        self.btn_full_page = QPushButton("Вся страница")
-        self.btn_full_page.clicked.connect(self.action_full_page)
-        crop_row.addWidget(self.btn_auto_crop)
-        crop_row.addWidget(self.btn_full_page)
-        mlay.addLayout(crop_row)
+        io_row = QHBoxLayout()
+        self.btn_open_files = QPushButton("Отдельные файлы…")
+        self.btn_open_files.clicked.connect(self.action_open_files)
+        self.btn_out_dir = QPushButton("Папка вывода…")
+        self.btn_out_dir.setToolTip(self.output_dir)
+        self.btn_out_dir.clicked.connect(self.action_select_output_dir)
+        io_row.addWidget(self.btn_open_files)
+        io_row.addWidget(self.btn_out_dir)
+        adv_outer.addLayout(io_row)
 
         self.btn_apply_st = QPushButton("Пересчитать через движок")
         self.btn_apply_st.setToolTip("Принудительно обновить результат выбранным движком (вкл. ScanTailor CLI)")
         self.btn_apply_st.clicked.connect(lambda: self._schedule_preview(delay_ms=0, force_fast=False))
-        mlay.addWidget(self.btn_apply_st)
+        adv_outer.addWidget(self.btn_apply_st)
 
-        self.btn_reset_page = QPushButton("Сбросить правки страницы")
-        self.btn_reset_page.clicked.connect(self.action_reset_overrides)
-        mlay.addWidget(self.btn_reset_page)
-
-        self.lbl_page_info = QLabel("Файл не выбран")
-        self.lbl_page_info.setObjectName("sectionHint")
-        self.lbl_page_info.setWordWrap(True)
-        mlay.addWidget(self.lbl_page_info)
-
-        clay.addWidget(grp_man)
-
-        # Group 3: ScanTailor path
-        grp_st = QGroupBox("Путь к ScanTailor CLI (необяз.)")
-        st_lay = QHBoxLayout(grp_st)
+        st_row = QHBoxLayout()
+        st_row.addWidget(QLabel("ScanTailor:"))
         self.txt_st_path = QLineEdit()
         self.txt_st_path.setPlaceholderText("Автопоиск…")
         self.txt_st_path.editingFinished.connect(self._on_st_path_edited)
         btn_st_browse = QPushButton("…")
         btn_st_browse.setFixedWidth(32)
         btn_st_browse.clicked.connect(self.action_browse_scantailor)
-        st_lay.addWidget(self.txt_st_path, 1)
-        st_lay.addWidget(btn_st_browse)
-        clay.addWidget(grp_st)
+        st_row.addWidget(self.txt_st_path, 1)
+        st_row.addWidget(btn_st_browse)
+        adv_outer.addLayout(st_row)
+
+        clay.addWidget(self.adv_panel)
 
         clay.addStretch(1)
         scroll.setWidget(content)
@@ -557,9 +604,20 @@ class MainWindow(QMainWindow):
 
     # ---------------- Theme & Settings Sync ----------------
 
+    def _on_toggle_advanced(self, expanded: bool) -> None:
+        self.adv_panel.setVisible(expanded)
+        self.btn_toggle_adv.setText("▾ Расширенные настройки" if expanded else "▸ Расширенные настройки")
+
     def _apply_theme(self, theme: str) -> None:
         self.settings.theme = "light" if theme == "light" else "dark"
-        self.setStyleSheet(get_stylesheet(self.settings.theme))
+        qss = get_stylesheet(self.settings.theme)
+        app = QApplication.instance()
+        if app is not None:
+            # Applying on QApplication ensures ALL QMessageBox/QDialog/QMenu popups match theme & stay readable!
+            app.setStyleSheet(qss)
+        else:
+            self.setStyleSheet(qss)
+        self.preview_widget.set_theme(self.settings.theme)
         self.btn_theme.setText("Светлая" if self.settings.theme == "dark" else "Тёмная")
 
     def action_toggle_theme(self) -> None:
@@ -577,6 +635,8 @@ class MainWindow(QMainWindow):
             self.spin_margins.setValue(self.settings.margins_mm)
             self.cmb_format.setCurrentIndex(max(0, self.cmb_format.findData(self.settings.output_format.value)))
             self.chk_ai.setChecked(self.settings.enable_ai_orientation)
+            self.chk_sheet_extract.setChecked(self.settings.enable_sheet_extract)
+            self.chk_remove_spine.setChecked(self.settings.remove_folder_spine)
             self.spin_ai_conf.setValue(int(round(self.settings.ai_confidence_threshold * 100)))
             self.chk_deskew.setChecked(self.settings.enable_deskew)
             self.chk_crop.setChecked(self.settings.enable_crop)
@@ -596,6 +656,8 @@ class MainWindow(QMainWindow):
         self.settings.margins_mm = float(self.spin_margins.value())
         self.settings.output_format = OutputFormat(self.cmb_format.currentData())
         self.settings.enable_ai_orientation = self.chk_ai.isChecked()
+        self.settings.enable_sheet_extract = self.chk_sheet_extract.isChecked()
+        self.settings.remove_folder_spine = self.chk_remove_spine.isChecked()
         self.settings.ai_confidence_threshold = float(self.spin_ai_conf.value()) / 100.0
         self.settings.enable_deskew = self.chk_deskew.isChecked()
         self.settings.enable_crop = self.chk_crop.isChecked()
@@ -708,6 +770,7 @@ class MainWindow(QMainWindow):
         self.settings.last_output_dir = default_out
         save_settings(self.settings)
         self.btn_out_dir.setToolTip(self.output_dir)
+        self.btn_reveal_out.setToolTip(self.output_dir)
         self.lbl_paths_hint.setText(f"Вывод: {self.output_dir}")
 
         self.load_files(files, input_root=folder, auto_resume_prompt=auto_resume_prompt)
@@ -864,7 +927,7 @@ class MainWindow(QMainWindow):
         err = sum(1 for r in self.records if r.status == DocStatus.ERROR)
         self.btn_flt_all.setText(f"Все ({total})")
         self.btn_flt_review.setText(f"Пров. ({rev})")
-        self.btn_flt_ok.setText(f"Готово ({ok})")
+        self.btn_flt_ok.setText(f"Ок ({ok})")
         self.btn_flt_err.setText(f"Ош. ({err})")
         self.lbl_counters.setText(f"Готово: {ok} • Проверка: {rev} • Ошибки: {err}")
 
@@ -972,7 +1035,7 @@ class MainWindow(QMainWindow):
             return
         self._cached_aligned_bgr = res.aligned_bgr
         oh, ow = res.output_bgr.shape[:2]
-        meta = f"{ow}×{oh} px  •  {res.engine_label}  •  {res.record.processing_ms:.0f} мс"
+        meta = f"{ow}×{oh} • {res.record.processing_ms:.0f} мс"
         self.preview_widget.set_images(
             aligned_bgr=res.aligned_bgr,
             output_bgr=res.output_bgr,

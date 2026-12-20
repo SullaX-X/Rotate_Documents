@@ -125,6 +125,15 @@ def _run_self_test(report_path: str | None = None) -> int:
     except Exception as exc:
         record_check("opencv_engine", False, f"OpenCV error: {exc}")
 
+    # 3b. Flatbed sheet extractor check
+    try:
+        from app.engine.sheet_detector import FlatbedSheetDetector
+
+        det = FlatbedSheetDetector.detect(img, remove_spine=True)
+        record_check("sheet_detector", det.box_px[2] > 100 and det.box_px[3] > 100, f"box={det.box_px}, has_lid={det.has_lid}")
+    except Exception as exc:
+        record_check("sheet_detector", False, f"SheetDetector error: {exc}")
+
     # 4. ScanTailor CLI check (required on Windows; optional on macOS/Linux)
     require_st = sys.platform == "win32"
     try:

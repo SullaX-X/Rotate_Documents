@@ -327,6 +327,58 @@ QMenu::item:selected {
     background-color: #2B6FE8;
     color: #FFFFFF;
 }
+
+QDialog, QMessageBox, QFileDialog {
+    background-color: #1E2128;
+    color: #F1F5F9;
+}
+
+QMessageBox QLabel, QDialog QLabel {
+    color: #F1F5F9;
+    background: transparent;
+}
+
+QMessageBox QPushButton {
+    min-width: 88px;
+    padding: 6px 14px;
+    background-color: #2B313D;
+    color: #F1F5F9;
+    border: 1px solid #454E61;
+    border-radius: 6px;
+}
+
+QMessageBox QPushButton:hover {
+    background-color: #363E4D;
+}
+
+QMessageBox QPushButton:default {
+    background-color: #2B6FE8;
+    border-color: #3E82F7;
+    color: #FFFFFF;
+}
+
+QToolTip {
+    background-color: #252A34;
+    color: #F1F5F9;
+    border: 1px solid #41495A;
+    padding: 4px 8px;
+    border-radius: 4px;
+}
+
+QPushButton#collapseBtn {
+    background-color: #20242C;
+    border: 1px solid #2E3440;
+    border-radius: 7px;
+    padding: 7px 10px;
+    text-align: left;
+    font-weight: 600;
+    color: #9FB4D6;
+}
+
+QPushButton#collapseBtn:hover {
+    background-color: #262B35;
+    color: #DCE7FA;
+}
 """
 
 LIGHT_QSS = """
@@ -591,6 +643,77 @@ QScrollArea > QWidget > QWidget {
 QSplitter::handle {
     background: #F2F4F8;
     width: 6px;
+}
+
+QMenu {
+    background-color: #FFFFFF;
+    color: #111827;
+    border: 1px solid #CBD5E1;
+    border-radius: 6px;
+    padding: 4px;
+}
+
+QMenu::item {
+    padding: 6px 18px;
+    border-radius: 4px;
+    color: #111827;
+}
+
+QMenu::item:selected {
+    background-color: #2563EB;
+    color: #FFFFFF;
+}
+
+QDialog, QMessageBox, QFileDialog {
+    background-color: #FFFFFF;
+    color: #111827;
+}
+
+QMessageBox QLabel, QDialog QLabel {
+    color: #111827;
+    background: transparent;
+}
+
+QMessageBox QPushButton {
+    min-width: 88px;
+    padding: 6px 14px;
+    background-color: #F3F4F6;
+    color: #111827;
+    border: 1px solid #CBD5E1;
+    border-radius: 6px;
+}
+
+QMessageBox QPushButton:hover {
+    background-color: #E5E7EB;
+}
+
+QMessageBox QPushButton:default {
+    background-color: #2563EB;
+    border-color: #1D4ED8;
+    color: #FFFFFF;
+}
+
+QToolTip {
+    background-color: #FFFFFF;
+    color: #111827;
+    border: 1px solid #CBD5E1;
+    padding: 4px 8px;
+    border-radius: 4px;
+}
+
+QPushButton#collapseBtn {
+    background-color: #F7F9FC;
+    border: 1px solid #DFE5EE;
+    border-radius: 7px;
+    padding: 7px 10px;
+    text-align: left;
+    font-weight: 600;
+    color: #36527E;
+}
+
+QPushButton#collapseBtn:hover {
+    background-color: #ECF1F8;
+    color: #1D4ED8;
 }
 """
 

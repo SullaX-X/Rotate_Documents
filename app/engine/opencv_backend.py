@@ -292,7 +292,10 @@ class OpenCVArchivalBackend:
             dark_thresh = max(diff_floor, noise_est + diff_floor * 0.85)
         else:
             dark_thresh = diff_floor
-        mask_dark = (dark_diff >= dark_thresh).astype(np.uint8) * 255
+        # Require genuine local sharpness so smooth scanner-lid glare gradients never trigger
+        blur_s = cv2.GaussianBlur(gray, (5, 5), 0)
+        hp = cv2.subtract(blur_s, gray)
+        mask_dark = ((dark_diff >= dark_thresh) & (hp >= 4)).astype(np.uint8) * 255
 
         # 3. Color saturation boost mask (preserves faint blue/purple stamps, signatures, tape/marks)
         sat_roi = sat[valid_top:valid_bot, valid_left:valid_right]
@@ -313,12 +316,25 @@ class OpenCVArchivalBackend:
             border_mask[valid_top:valid_bot, valid_left:valid_right] = fg[valid_top:valid_bot, valid_left:valid_right]
             fg = border_mask
 
-        # Clean dust speckles
+        # Clean dust speckles and isolated tiny scanner-glass specks before dilation
         fg = cv2.morphologyEx(
             fg,
             cv2.MORPH_OPEN,
             cv2.getStructuringElement(cv2.MORPH_RECT, (open_k, open_k)),
         )
+        # Drop isolated tiny noise components (< 0.018% of working image)
+        n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+        min_blob_px = max(6, int(sw * sh * 0.00018))
+        if sensitivity == ContentSensitivity.CAUTIOUS:
+            min_blob_px = max(4, int(min_blob_px * 0.5))
+        elif sensitivity == ContentSensitivity.AGGRESSIVE:
+            min_blob_px = max(10, int(min_blob_px * 1.6))
+        if n_cc > 1:
+            keep = np.zeros(n_cc, dtype=np.uint8)
+            for lbl in range(1, n_cc):
+                if cc_stats[lbl, cv2.CC_STAT_AREA] >= min_blob_px:
+                    keep[lbl] = 255
+            fg = keep[cc_labels]
 
         # Connect nearby text/lines into content regions
         connect_w = max(9, int(sw * 0.018))

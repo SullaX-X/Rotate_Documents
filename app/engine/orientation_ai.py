@@ -141,32 +141,21 @@ class OrientationAI:
         return self._to_probs(out)
 
     @staticmethod
-    def _extract_crops(img_bgr: np.ndarray, multi: bool) -> list[np.ndarray]:
+    def _extract_zones(img_bgr: np.ndarray) -> tuple[list[np.ndarray], str]:
+        """Return 3 complementary zones: [full_center, first_zone, second_zone] and layout tag."""
         h, w = img_bgr.shape[:2]
-        if not multi:
-            return [img_bgr]
-
-        crops: list[np.ndarray] = [img_bgr]
-        aspect = w / float(max(1, h))
-        if aspect >= 1.35:
-            # Wide landscape / spread / receipt: add left and right overlapping crops
-            cw = max(int(h * 1.1), int(w * 0.55))
-            cw = min(cw, w)
-            crops.append(img_bgr[:, :cw])
-            crops.append(img_bgr[:, w - cw :])
-        elif aspect <= 0.74:
-            # Tall portrait / narrow strip: add top and bottom overlapping crops
-            ch = max(int(w * 1.1), int(h * 0.55))
-            ch = min(ch, h)
-            crops.append(img_bgr[:ch, :])
-            crops.append(img_bgr[h - ch :, :])
-        else:
-            # Near-square: add zoomed center 75% crop
-            mx = int(w * 0.125)
-            my = int(h * 0.125)
-            if w - 2 * mx >= 100 and h - 2 * my >= 100:
-                crops.append(img_bgr[my : h - my, mx : w - mx])
-        return crops
+        aspect = h / float(max(1, w))
+        if aspect >= 1.15:
+            zh = max(120, int(h * 0.60))
+            return [img_bgr, img_bgr[:zh, :], img_bgr[h - zh :, :]], "portrait"
+        if aspect <= 1.0 / 1.15:
+            zw = max(120, int(w * 0.60))
+            return [img_bgr, img_bgr[:, :zw], img_bgr[:, w - zw :]], "landscape"
+        mx = int(w * 0.125)
+        my = int(h * 0.125)
+        top_h = max(120, int(h * 0.70))
+        zoom = img_bgr[my : h - my, mx : w - mx] if (w - 2 * mx >= 100 and h - 2 * my >= 100) else img_bgr
+        return [img_bgr, zoom, img_bgr[:top_h, :]], "square"
 
     def predict(self, img_bgr: np.ndarray) -> OrientationPrediction:
         if not self._available or self._session is None or img_bgr is None or img_bgr.size == 0:
@@ -179,20 +168,54 @@ class OrientationAI:
             )
 
         try:
-            # Fast single-crop pass first (3x faster than default batch=3 duplicate crops)
-            probs = self._run_batch([img_bgr])
+            # Single batched 3-zone forward pass (~12-18 ms on CPU)
+            zones, layout = self._extract_zones(img_bgr)
+            batch = np.stack([self._preprocess_crop(c) for c in zones], axis=0).astype(np.float32)
+            raw_out = self._session.run(None, {self._input_name: batch})[0]
+
+            # Convert each row independently into probabilities
+            sums = raw_out.sum(axis=1)
+            if np.allclose(sums, 1.0, atol=0.05) and float(raw_out.min()) >= -1e-4:
+                per_zone = np.clip(raw_out, 0.0, 1.0)
+            else:
+                shifted = raw_out - raw_out.max(axis=1, keepdims=True)
+                exp = np.exp(shifted)
+                per_zone = exp / np.maximum(exp.sum(axis=1, keepdims=True), 1e-9)
+
+            # Weighted average favoring full-page view while incorporating top/bottom or left/right zones
+            probs = 0.45 * per_zone[0] + 0.275 * per_zone[1] + 0.275 * per_zone[2]
+
+            # Header consensus guard for symmetrical tabular portrait forms:
+            # If the TOP 60% strongly reads upright (0°) while center guessed 180°
+            # and the BOTTOM 60% does NOT strongly confirm 180°, trust upright (or flag low conf).
+            idx_0 = self._labels.index(0)
+            idx_180 = self._labels.index(180)
+            if layout == "portrait":
+                z_full = per_zone[0]
+                z_top = per_zone[1]
+                z_bot = per_zone[2]
+                top_votes_0 = float(z_top[idx_0])
+                bot_votes_180 = float(z_bot[idx_180])
+                full_votes_180 = float(z_full[idx_180])
+                if top_votes_0 >= 0.80 and full_votes_180 >= 0.50 and bot_votes_180 < 0.72:
+                    # Symmetrical grid/cover whose real header at the top is upright
+                    probs = 0.55 * z_top + 0.25 * z_bot + 0.20 * z_full
+
+            # Zone disagreement penalty: if zones strongly vote for different orientations,
+            # lower confidence slightly so uncertain pages go to "На проверку" instead of blind flips.
+            zone_preds = [int(np.argmax(per_zone[i])) for i in range(len(per_zone))]
+            zone_confs = [float(per_zone[i, zone_preds[i]]) for i in range(len(per_zone))]
             top_idx = int(np.argmax(probs))
             top_conf = float(probs[top_idx])
 
-            # If ambiguous (< 0.82), re-evaluate with 3 complementary crops (top/bottom or left/right)
-            if top_conf < 0.82:
-                multi_crops = self._extract_crops(img_bgr, multi=True)
-                if len(multi_crops) > 1:
-                    probs_multi = self._run_batch(multi_crops)
-                    # Blend center + multi-crop gently favoring multi-crop consensus
-                    probs = 0.35 * probs + 0.65 * probs_multi
-                    top_idx = int(np.argmax(probs))
-                    top_conf = float(probs[top_idx])
+            strong_disagree = any(
+                (zone_preds[i] != top_idx and zone_confs[i] >= 0.78)
+                for i in range(len(per_zone))
+            )
+            if strong_disagree and not (
+                layout == "portrait" and top_idx == idx_0 and float(per_zone[1, idx_0]) >= 0.80
+            ):
+                top_conf = min(top_conf, 0.68)
 
             detected_cw = self._labels[top_idx]
             fix_cw = (360 - detected_cw) % 360

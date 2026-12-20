@@ -18,6 +18,7 @@ from app.engine.io_utils import (
 from app.engine.opencv_backend import OpenCVArchivalBackend
 from app.engine.orientation_ai import OrientationAI
 from app.engine.scantailor_backend import ScanTailorBackend
+from app.engine.sheet_detector import FlatbedSheetDetector
 from app.models import DocStatus, DocumentRecord
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,7 @@ class DocumentPipeline:
         self.orientation_ai = OrientationAI.shared()
         self.scantailor = ScanTailorBackend()
         self.opencv = OpenCVArchivalBackend()
+        self.sheet_detector = FlatbedSheetDetector()
 
     def get_engine_status(self, settings: AppSettings) -> tuple[str, bool]:
         """Return (human-readable status text, scantailor_ready)."""
@@ -83,11 +85,25 @@ class DocumentPipeline:
         dpi = get_image_dpi(record.input_path, src_bgr.shape)
         record.source_dpi = dpi
 
-        # Stage 1: Orientation (0/90/180/270)
+        # Stage 0: Isolate target physical sheet from raw flatbed folder scan
+        # (removes open-lid scanner strips and left bound-folder spine/stub when present).
+        # Bypassed if user explicitly requested "Вся страница" (disable_crop).
+        crop_disabled = record.overrides.disable_crop or not settings.enable_crop
+        if settings.enable_sheet_extract and not record.overrides.disable_crop:
+            sheet_det = self.sheet_detector.detect(
+                src_bgr,
+                remove_spine=settings.remove_folder_spine,
+            )
+            sx, sy, sw, sh = sheet_det.box_px
+            sheet_bgr = src_bgr[sy : sy + sh, sx : sx + sw]
+        else:
+            sheet_bgr = src_bgr
+
+        # Stage 1: Orientation (0/90/180/270) on the isolated target sheet
         if record.overrides.rotation_90 is not None:
             rot_cw = int(record.overrides.rotation_90) % 360
         elif settings.enable_ai_orientation and self.orientation_ai.available:
-            pred = self.orientation_ai.predict(src_bgr)
+            pred = self.orientation_ai.predict(sheet_bgr)
             record.detected_rotation_90 = pred.fix_cw
             record.orientation_confidence = pred.confidence
             if pred.confidence < settings.ai_confidence_threshold:
@@ -109,7 +125,7 @@ class DocumentPipeline:
             record.orientation_confidence = 0.0
             rot_cw = 0
 
-        upright_bgr = rotate_90_cw(src_bgr, rot_cw)
+        upright_bgr = rotate_90_cw(sheet_bgr, rot_cw)
 
         # Stage 2: OpenCV analysis (always run for fast interactive crop box & deskew metadata)
         effective_color = record.overrides.color_mode or settings.color_mode
@@ -135,7 +151,6 @@ class DocumentPipeline:
         ah, aw = aligned_bgr.shape[:2]
 
         # Stage 3: Content box detection / manual override
-        crop_disabled = record.overrides.disable_crop or not settings.enable_crop
         if crop_disabled:
             crop_px = (0, 0, aw, ah)
             crop_norm = (0.0, 0.0, 1.0, 1.0)

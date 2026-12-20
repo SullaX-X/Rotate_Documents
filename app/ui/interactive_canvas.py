@@ -43,6 +43,7 @@ class DocumentCanvas(QWidget):
         self._qimage: QImage | None = None
         self._crop_norm: tuple[float, float, float, float] | None = None
         self._show_grid: bool = False
+        self._theme: str = "dark"
         self._zoom: float = 1.0
         self._pan_offset = QPointF(0.0, 0.0)
         self._placeholder: str = "Выберите папку или перетащите сканы сюда"
@@ -69,6 +70,10 @@ class DocumentCanvas(QWidget):
 
     def set_show_grid(self, enabled: bool) -> None:
         self._show_grid = bool(enabled)
+        self.update()
+
+    def set_theme(self, theme: str) -> None:
+        self._theme = "light" if theme == "light" else "dark"
         self.update()
 
     def set_placeholder(self, text: str) -> None:
@@ -161,26 +166,36 @@ class DocumentCanvas(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        # Background canvas
-        p.fillRect(self.rect(), QColor("#111318"))
+        is_light = self._theme == "light"
+        bg_color = QColor("#E6EBF2") if is_light else QColor("#111318")
+        border_col = QColor("#CBD5E1") if is_light else QColor("#2A2F3A")
+        title_col = QColor("#334155") if is_light else QColor("#8E9BB0")
+        placeholder_col = QColor("#64748B") if is_light else QColor("#6B7485")
+        shadow_col = QColor(15, 23, 42, 42) if is_light else QColor(0, 0, 0, 100)
+        dim_col = QColor(15, 23, 42, 78) if is_light else QColor(0, 0, 0, 118)
+
+        # Theme-aware canvas background + subtle frame border
+        p.fillRect(self.rect(), bg_color)
+        p.setPen(QPen(border_col, 1))
+        p.drawRect(self.rect().adjusted(0, 0, -1, -1))
 
         if self.title:
-            p.setPen(QColor("#8E9BB0"))
+            p.setPen(title_col)
             p.drawText(QRectF(10, 4, self.width() - 20, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.title)
 
         if self._qimage is None or self._qimage.isNull():
-            p.setPen(QColor("#6B7485"))
+            p.setPen(placeholder_col)
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self._placeholder)
             return
 
         img_rect = self._image_draw_rect()
         # Subtle shadow behind document
-        p.fillRect(img_rect.translated(3, 3), QColor(0, 0, 0, 100))
+        p.fillRect(img_rect.translated(3, 3), shadow_col)
         p.drawImage(img_rect, self._qimage)
 
         # Alignment grid overlay (helps inspect horizontal straightness)
         if self._show_grid:
-            grid_pen = QPen(QColor(80, 175, 255, 85), 1, Qt.PenStyle.DashLine)
+            grid_pen = QPen(QColor(37, 99, 235, 95) if is_light else QColor(80, 175, 255, 85), 1, Qt.PenStyle.DashLine)
             p.setPen(grid_pen)
             cols, rows = 8, 10
             for i in range(1, cols):
@@ -194,11 +209,10 @@ class DocumentCanvas(QWidget):
         if self._crop_norm is not None:
             cr = self._crop_widget_rect(img_rect)
             # Dim outside crop region
-            dim = QColor(0, 0, 0, 118)
-            p.fillRect(QRectF(img_rect.left(), img_rect.top(), img_rect.width(), max(0.0, cr.top() - img_rect.top())), dim)
-            p.fillRect(QRectF(img_rect.left(), cr.bottom(), img_rect.width(), max(0.0, img_rect.bottom() - cr.bottom())), dim)
-            p.fillRect(QRectF(img_rect.left(), cr.top(), max(0.0, cr.left() - img_rect.left()), cr.height()), dim)
-            p.fillRect(QRectF(cr.right(), cr.top(), max(0.0, img_rect.right() - cr.right()), cr.height()), dim)
+            p.fillRect(QRectF(img_rect.left(), img_rect.top(), img_rect.width(), max(0.0, cr.top() - img_rect.top())), dim_col)
+            p.fillRect(QRectF(img_rect.left(), cr.bottom(), img_rect.width(), max(0.0, img_rect.bottom() - cr.bottom())), dim_col)
+            p.fillRect(QRectF(img_rect.left(), cr.top(), max(0.0, cr.left() - img_rect.left()), cr.height()), dim_col)
+            p.fillRect(QRectF(cr.right(), cr.top(), max(0.0, img_rect.right() - cr.right()), cr.height()), dim_col)
 
             # Frame border
             border_color = QColor("#38BDF8") if self.editable_crop else QColor("#22C55E")
@@ -361,16 +375,19 @@ class DualPreviewWidget(QWidget):
         bar.addWidget(self.btn_grid)
 
         self.btn_zoom_out = QPushButton("−")
-        self.btn_zoom_out.setFixedWidth(28)
+        self.btn_zoom_out.setFixedWidth(30)
+        self.btn_zoom_out.setStyleSheet("padding: 4px 0px; font-weight: 700;")
         self.btn_zoom_out.clicked.connect(lambda: self._zoom(1.0 / 1.2))
         bar.addWidget(self.btn_zoom_out)
 
         self.btn_zoom_fit = QPushButton("Вписать")
+        self.btn_zoom_fit.setStyleSheet("padding: 4px 10px;")
         self.btn_zoom_fit.clicked.connect(self.reset_zoom)
         bar.addWidget(self.btn_zoom_fit)
 
         self.btn_zoom_in = QPushButton("+")
-        self.btn_zoom_in.setFixedWidth(28)
+        self.btn_zoom_in.setFixedWidth(30)
+        self.btn_zoom_in.setStyleSheet("padding: 4px 0px; font-weight: 700;")
         self.btn_zoom_in.clicked.connect(lambda: self._zoom(1.2))
         bar.addWidget(self.btn_zoom_in)
 
@@ -417,6 +434,10 @@ class DualPreviewWidget(QWidget):
         self._grid_enabled = bool(enabled)
         self.canvas_aligned.set_show_grid(enabled)
         self.canvas_result.set_show_grid(enabled)
+
+    def set_theme(self, theme: str) -> None:
+        self.canvas_aligned.set_theme(theme)
+        self.canvas_result.set_theme(theme)
 
     def _zoom(self, factor: float) -> None:
         self.canvas_aligned.zoom_by(factor)

@@ -102,6 +102,8 @@ class AppSettings:
     ai_confidence_threshold: float = 0.75
     enable_deskew: bool = True
     enable_crop: bool = True
+    enable_sheet_extract: bool = True
+    remove_folder_spine: bool = True
     output_format: OutputFormat = OutputFormat.JPG
     jpeg_quality: int = 92
     auto_pdf_per_folder: bool = False
@@ -147,6 +149,8 @@ class AppSettings:
                     kwargs[k] = str(v) if str(v) in {"0", "1", "2"} else "1"
                 elif k == "theme":
                     kwargs[k] = "light" if v == "light" else "dark"
+                elif k in ("enable_ai_orientation", "enable_deskew", "enable_crop", "enable_sheet_extract", "remove_folder_spine", "auto_pdf_per_folder", "preserve_folder_structure"):
+                    kwargs[k] = bool(v)
                 else:
                     kwargs[k] = v
             except Exception:
