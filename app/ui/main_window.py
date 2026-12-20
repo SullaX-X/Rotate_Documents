@@ -1,0 +1,1368 @@
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+from PySide6.QtCore import Qt, QThread, QTimer
+from PySide6.QtGui import QAction, QColor, QDragEnterEvent, QDropEvent, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSpinBox,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app import APP_NAME, APP_VERSION
+from app.config import (
+    AppSettings,
+    ColorMode,
+    ContentSensitivity,
+    EngineMode,
+    LAYOUT_MODES,
+    OutputFormat,
+    SUPPORTED_IMAGE_EXTS,
+    load_settings,
+    natural_sort_key,
+    save_settings,
+)
+from app.engine.batch_runner import (
+    BatchCheckpointStore,
+    BatchProcessor,
+    BatchProgress,
+    discover_image_files,
+)
+from app.engine.io_utils import ensure_output_path, read_image
+from app.engine.pipeline import DocumentPipeline, PreviewResult
+from app.models import DocStatus, DocumentRecord
+from app.ui.interactive_canvas import DualPreviewWidget
+from app.ui.theme import get_stylesheet
+from app.ui.workers import BatchWorker, PdfWorker, PreviewTask
+
+logger = logging.getLogger(__name__)
+
+
+def _format_eta(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"{sec}с"
+    m, s = divmod(sec, 60)
+    if m < 60:
+        return f"{m}м {s:02d}с"
+    h, m = divmod(m, 60)
+    return f"{h}ч {m:02d}м"
+
+
+def _status_badge(status: DocStatus) -> tuple[str, str]:
+    return {
+        DocStatus.PENDING: ("•", "#8E99AB"),
+        DocStatus.OK: ("✔", "#34D399"),
+        DocStatus.APPROVED: ("★", "#60A5FA"),
+        DocStatus.NEEDS_REVIEW: ("⚠", "#FBBF24"),
+        DocStatus.SKIPPED: ("↷", "#94A3B8"),
+        DocStatus.ERROR: ("✖", "#F87171"),
+    }.get(status, ("•", "#8E99AB"))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, settings: AppSettings | None = None) -> None:
+        super().__init__()
+        self.settings = settings or load_settings()
+        self.pipeline = DocumentPipeline()
+
+        self.input_root: str | None = None
+        self.output_dir: str = self.settings.last_output_dir or str(Path.cwd() / "готовые_документы")
+        self.records: list[DocumentRecord] = []
+        self._record_idx_by_normpath: dict[str, int] = {}
+        self._active_filter: str = "all"  # "all" | "review" | "ok" | "error"
+        self._current_record_idx: int = -1
+
+        # Cached image state for instant manual slider/crop previews
+        self._cached_source_path: str = ""
+        self._cached_source_bgr: np.ndarray | None = None
+        self._cached_aligned_bgr: np.ndarray | None = None
+        self._preview_seq: int = 0
+        self._active_preview_threads: set[QThread] = set()
+        self._preview_thread: QThread | None = None
+        self._preview_worker: PreviewTask | None = None
+        self._preview_debounce = QTimer(self)
+        self._preview_debounce.setSingleShot(True)
+        self._preview_debounce.setInterval(90)
+        self._preview_debounce.timeout.connect(self._run_preview_now)
+
+        # Batch state
+        self._batch_processor: BatchProcessor | None = None
+        self._batch_thread: QThread | None = None
+        self._batch_worker: BatchWorker | None = None
+        self._is_batch_running: bool = False
+        self._counts_dirty_timer = QTimer(self)
+        self._counts_dirty_timer.setSingleShot(True)
+        self._counts_dirty_timer.setInterval(250)
+        self._counts_dirty_timer.timeout.connect(self._refresh_filter_counts)
+
+        # PDF state
+        self._pdf_thread: QThread | None = None
+        self._pdf_worker: PdfWorker | None = None
+
+        self._updating_controls: bool = False
+
+        self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} — Умная обработка архивных документов")
+        self.resize(1420, 880)
+        self.setMinimumSize(1080, 700)
+        self.setAcceptDrops(True)
+
+        self._build_ui()
+        self._apply_theme(self.settings.theme)
+        self._sync_controls_from_settings()
+        self._refresh_engine_pill()
+        self._setup_shortcuts()
+
+    # ---------------- UI Construction ----------------
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        root.setObjectName("rootWidget")
+        self.setCentralWidget(root)
+
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        outer.addWidget(self._build_top_bar())
+
+        center_wrap = QWidget()
+        center_layout = QHBoxLayout(center_wrap)
+        center_layout.setContentsMargins(10, 10, 10, 8)
+        center_layout.setSpacing(8)
+
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.main_splitter.addWidget(self._build_left_panel())
+        self.main_splitter.addWidget(self._build_center_panel())
+        self.main_splitter.addWidget(self._build_right_panel())
+        self.main_splitter.setStretchFactor(0, 0)
+        self.main_splitter.setStretchFactor(1, 1)
+        self.main_splitter.setStretchFactor(2, 0)
+        self.main_splitter.setSizes([290, 780, 320])
+
+        center_layout.addWidget(self.main_splitter)
+        outer.addWidget(center_wrap, 1)
+
+        outer.addWidget(self._build_status_bar())
+
+    def _build_top_bar(self) -> QWidget:
+        bar = QWidget()
+        bar.setObjectName("topBar")
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(8)
+
+        title = QLabel(APP_NAME)
+        title.setObjectName("appTitle")
+        lay.addWidget(title)
+
+        lay.addSpacing(8)
+
+        self.btn_open_folder = QPushButton("Открыть папку")
+        self.btn_open_folder.clicked.connect(self.action_open_folder)
+        lay.addWidget(self.btn_open_folder)
+
+        self.btn_open_files = QPushButton("Выбрать файлы")
+        self.btn_open_files.clicked.connect(self.action_open_files)
+        lay.addWidget(self.btn_open_files)
+
+        self.btn_out_dir = QPushButton("Папка вывода")
+        self.btn_out_dir.setToolTip(self.output_dir)
+        self.btn_out_dir.clicked.connect(self.action_select_output_dir)
+        lay.addWidget(self.btn_out_dir)
+
+        self.btn_reveal_out = QPushButton("Открыть вывод")
+        self.btn_reveal_out.clicked.connect(self.action_open_output_dir)
+        lay.addWidget(self.btn_reveal_out)
+
+        lay.addStretch(1)
+
+        self.btn_batch_start = QPushButton("Запустить пакет")
+        self.btn_batch_start.setObjectName("primaryBtn")
+        self.btn_batch_start.clicked.connect(self.action_start_batch)
+        lay.addWidget(self.btn_batch_start)
+
+        self.btn_batch_pause = QPushButton("Пауза")
+        self.btn_batch_pause.setObjectName("warningBtn")
+        self.btn_batch_pause.setVisible(False)
+        self.btn_batch_pause.clicked.connect(self.action_toggle_pause)
+        lay.addWidget(self.btn_batch_pause)
+
+        self.btn_batch_stop = QPushButton("Стоп")
+        self.btn_batch_stop.setObjectName("dangerBtn")
+        self.btn_batch_stop.setVisible(False)
+        self.btn_batch_stop.clicked.connect(self.action_stop_batch)
+        lay.addWidget(self.btn_batch_stop)
+
+        self.btn_pdf = QPushButton("Собрать PDF ▾")
+        pdf_menu = QMenu(self)
+        act_pdf_all = QAction("Текущий список в 1 PDF…", self)
+        act_pdf_all.triggered.connect(self.action_export_single_pdf)
+        act_pdf_folders = QAction("По 1 PDF на каждую папку-дело", self)
+        act_pdf_folders.triggered.connect(self.action_export_folder_pdfs)
+        pdf_menu.addAction(act_pdf_all)
+        pdf_menu.addAction(act_pdf_folders)
+        self.btn_pdf.setMenu(pdf_menu)
+        lay.addWidget(self.btn_pdf)
+
+        self.lbl_engine_pill = QLabel("Проверка движка…")
+        self.lbl_engine_pill.setObjectName("enginePillFallback")
+        lay.addWidget(self.lbl_engine_pill)
+
+        self.btn_theme = QPushButton("Светлая" if self.settings.theme == "dark" else "Тёмная")
+        self.btn_theme.setToolTip("Переключить тему оформления")
+        self.btn_theme.clicked.connect(self.action_toggle_theme)
+        lay.addWidget(self.btn_theme)
+
+        return bar
+
+    def _build_left_panel(self) -> QWidget:
+        panel = QWidget()
+        panel.setObjectName("leftPanel")
+        panel.setMinimumWidth(240)
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(8)
+
+        lbl_head = QLabel("Очередь документов")
+        lbl_head.setStyleSheet("font-weight: 700; font-size: 13px;")
+        lay.addWidget(lbl_head)
+
+        self.txt_search = QLineEdit()
+        self.txt_search.setPlaceholderText("Поиск по имени файла…")
+        self.txt_search.setClearButtonEnabled(True)
+        self.txt_search.textChanged.connect(self._rebuild_doc_list)
+        lay.addWidget(self.txt_search)
+
+        tabs_row = QHBoxLayout()
+        tabs_row.setSpacing(4)
+        self.btn_flt_all = QPushButton("Все (0)")
+        self.btn_flt_review = QPushButton("Проверка (0)")
+        self.btn_flt_ok = QPushButton("Готово (0)")
+        self.btn_flt_err = QPushButton("Ош. (0)")
+
+        for btn, key in (
+            (self.btn_flt_all, "all"),
+            (self.btn_flt_review, "review"),
+            (self.btn_flt_ok, "ok"),
+            (self.btn_flt_err, "error"),
+        ):
+            btn.setObjectName("tabBtn")
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _chk=False, k=key: self._set_filter(k))
+            tabs_row.addWidget(btn)
+        self.btn_flt_all.setChecked(True)
+        lay.addLayout(tabs_row)
+
+        self.list_docs = QListWidget()
+        self.list_docs.currentItemChanged.connect(self._on_list_selection_changed)
+        lay.addWidget(self.list_docs, 1)
+
+        self.lbl_paths_hint = QLabel(f"Вывод: {self.output_dir}")
+        self.lbl_paths_hint.setObjectName("sectionHint")
+        self.lbl_paths_hint.setWordWrap(True)
+        lay.addWidget(self.lbl_paths_hint)
+
+        return panel
+
+    def _build_center_panel(self) -> QWidget:
+        panel = QWidget()
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        self.review_banner = QFrame()
+        self.review_banner.setObjectName("reviewBanner")
+        self.review_banner.setVisible(False)
+        rb_lay = QHBoxLayout(self.review_banner)
+        rb_lay.setContentsMargins(10, 6, 10, 6)
+        self.lbl_review_banner = QLabel("")
+        self.lbl_review_banner.setObjectName("reviewBannerText")
+        self.lbl_review_banner.setWordWrap(True)
+        rb_lay.addWidget(self.lbl_review_banner, 1)
+
+        self.btn_quick_approve = QPushButton("Всё верно — одобрить")
+        self.btn_quick_approve.setObjectName("successBtn")
+        self.btn_quick_approve.clicked.connect(self.action_save_and_next)
+        rb_lay.addWidget(self.btn_quick_approve)
+        lay.addWidget(self.review_banner)
+
+        self.preview_widget = DualPreviewWidget()
+        self.preview_widget.cropBoxChanged.connect(self._on_canvas_crop_changed)
+        self.preview_widget.cropBoxCommitted.connect(self._on_canvas_crop_committed)
+        lay.addWidget(self.preview_widget, 1)
+
+        return panel
+
+    def _build_right_panel(self) -> QWidget:
+        panel = QWidget()
+        panel.setObjectName("rightPanel")
+        panel.setMinimumWidth(285)
+        outer = QVBoxLayout(panel)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(8)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        clay = QVBoxLayout(content)
+        clay.setContentsMargins(2, 0, 4, 4)
+        clay.setSpacing(8)
+
+        # Group 1: Pipeline settings
+        grp_cfg = QGroupBox("Настройки обработки")
+        form = QFormLayout(grp_cfg)
+        form.setSpacing(7)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+
+        self.cmb_engine = QComboBox()
+        for em in EngineMode:
+            self.cmb_engine.addItem(em.label, em.value)
+        self.cmb_engine.currentIndexChanged.connect(self._on_setting_changed)
+        form.addRow("Движок:", self.cmb_engine)
+
+        self.cmb_color = QComboBox()
+        for cm in ColorMode:
+            self.cmb_color.addItem(cm.label, cm.value)
+        self.cmb_color.currentIndexChanged.connect(self._on_setting_changed)
+        form.addRow("Цвет / фон:", self.cmb_color)
+
+        self.cmb_sensitivity = QComboBox()
+        for cs in ContentSensitivity:
+            self.cmb_sensitivity.addItem(cs.label, cs.value)
+        self.cmb_sensitivity.currentIndexChanged.connect(self._on_setting_changed)
+        form.addRow("Обрезка:", self.cmb_sensitivity)
+
+        self.cmb_layout = QComboBox()
+        for val, lbl in LAYOUT_MODES:
+            self.cmb_layout.addItem(lbl, val)
+        self.cmb_layout.currentIndexChanged.connect(self._on_setting_changed)
+        form.addRow("Разметка:", self.cmb_layout)
+
+        self.spin_margins = QDoubleSpinBox()
+        self.spin_margins.setRange(0.0, 25.0)
+        self.spin_margins.setSingleStep(0.5)
+        self.spin_margins.setSuffix(" мм")
+        self.spin_margins.valueChanged.connect(self._on_setting_changed)
+        form.addRow("Поля:", self.spin_margins)
+
+        self.cmb_format = QComboBox()
+        for fmt in OutputFormat:
+            self.cmb_format.addItem(fmt.label, fmt.value)
+        self.cmb_format.currentIndexChanged.connect(self._on_setting_changed)
+        form.addRow("Формат:", self.cmb_format)
+
+        self.chk_ai = QCheckBox("Автоповорот ИИ (0°/90°/180°/270°)")
+        self.chk_ai.toggled.connect(self._on_setting_changed)
+        form.addRow(self.chk_ai)
+
+        self.spin_ai_conf = QSpinBox()
+        self.spin_ai_conf.setRange(40, 99)
+        self.spin_ai_conf.setSuffix(" %")
+        self.spin_ai_conf.setToolTip("Документы с уверенностью ИИ ниже порога попадут в «На проверку»")
+        self.spin_ai_conf.valueChanged.connect(self._on_setting_changed)
+        form.addRow("Порог ИИ:", self.spin_ai_conf)
+
+        self.chk_deskew = QCheckBox("Автовыравнивание наклона")
+        self.chk_deskew.toggled.connect(self._on_setting_changed)
+        form.addRow(self.chk_deskew)
+
+        self.chk_crop = QCheckBox("Автообрезка пустых краёв")
+        self.chk_crop.toggled.connect(self._on_setting_changed)
+        form.addRow(self.chk_crop)
+
+        self.chk_auto_pdf = QCheckBox("Авто-PDF по папкам после пакета")
+        self.chk_auto_pdf.toggled.connect(self._on_setting_changed)
+        form.addRow(self.chk_auto_pdf)
+
+        self.spin_workers = QSpinBox()
+        self.spin_workers.setRange(1, 16)
+        self.spin_workers.setToolTip("Количество параллельных потоков обработки")
+        self.spin_workers.valueChanged.connect(self._on_setting_changed)
+        form.addRow("Потоков:", self.spin_workers)
+
+        clay.addWidget(grp_cfg)
+
+        # Group 2: Manual page overrides
+        grp_man = QGroupBox("Ручная правка страницы")
+        mlay = QVBoxLayout(grp_man)
+        mlay.setSpacing(7)
+
+        rot_row = QHBoxLayout()
+        self.btn_rot_ccw = QPushButton("↺ -90° (Q)")
+        self.btn_rot_ccw.clicked.connect(lambda: self.action_rotate_step(-90))
+        self.btn_rot_cw = QPushButton("↻ +90° (E)")
+        self.btn_rot_cw.clicked.connect(lambda: self.action_rotate_step(90))
+        self.btn_rot_180 = QPushButton("180° (R)")
+        self.btn_rot_180.clicked.connect(lambda: self.action_rotate_step(180))
+        rot_row.addWidget(self.btn_rot_ccw)
+        rot_row.addWidget(self.btn_rot_cw)
+        rot_row.addWidget(self.btn_rot_180)
+        mlay.addLayout(rot_row)
+
+        angle_hdr = QHBoxLayout()
+        angle_hdr.addWidget(QLabel("Точный угол:"))
+        self.spin_angle = QDoubleSpinBox()
+        self.spin_angle.setRange(-25.0, 25.0)
+        self.spin_angle.setSingleStep(0.1)
+        self.spin_angle.setDecimals(1)
+        self.spin_angle.setSuffix("°")
+        self.spin_angle.valueChanged.connect(self._on_angle_spin_changed)
+        angle_hdr.addWidget(self.spin_angle)
+        self.btn_auto_angle = QPushButton("Авто")
+        self.btn_auto_angle.clicked.connect(self.action_reset_angle_auto)
+        angle_hdr.addWidget(self.btn_auto_angle)
+        mlay.addLayout(angle_hdr)
+
+        self.slider_angle = QSlider(Qt.Orientation.Horizontal)
+        self.slider_angle.setRange(-250, 250)  # tenths of a degree
+        self.slider_angle.valueChanged.connect(self._on_angle_slider_changed)
+        mlay.addWidget(self.slider_angle)
+
+        crop_row = QHBoxLayout()
+        self.btn_auto_crop = QPushButton("Авто-рамка")
+        self.btn_auto_crop.clicked.connect(self.action_auto_crop)
+        self.btn_full_page = QPushButton("Вся страница")
+        self.btn_full_page.clicked.connect(self.action_full_page)
+        crop_row.addWidget(self.btn_auto_crop)
+        crop_row.addWidget(self.btn_full_page)
+        mlay.addLayout(crop_row)
+
+        self.btn_apply_st = QPushButton("Пересчитать через движок")
+        self.btn_apply_st.setToolTip("Принудительно обновить результат выбранным движком (вкл. ScanTailor CLI)")
+        self.btn_apply_st.clicked.connect(lambda: self._schedule_preview(delay_ms=0, force_fast=False))
+        mlay.addWidget(self.btn_apply_st)
+
+        self.btn_reset_page = QPushButton("Сбросить правки страницы")
+        self.btn_reset_page.clicked.connect(self.action_reset_overrides)
+        mlay.addWidget(self.btn_reset_page)
+
+        self.lbl_page_info = QLabel("Файл не выбран")
+        self.lbl_page_info.setObjectName("sectionHint")
+        self.lbl_page_info.setWordWrap(True)
+        mlay.addWidget(self.lbl_page_info)
+
+        clay.addWidget(grp_man)
+
+        # Group 3: ScanTailor path
+        grp_st = QGroupBox("Путь к ScanTailor CLI (необяз.)")
+        st_lay = QHBoxLayout(grp_st)
+        self.txt_st_path = QLineEdit()
+        self.txt_st_path.setPlaceholderText("Автопоиск…")
+        self.txt_st_path.editingFinished.connect(self._on_st_path_edited)
+        btn_st_browse = QPushButton("…")
+        btn_st_browse.setFixedWidth(32)
+        btn_st_browse.clicked.connect(self.action_browse_scantailor)
+        st_lay.addWidget(self.txt_st_path, 1)
+        st_lay.addWidget(btn_st_browse)
+        clay.addWidget(grp_st)
+
+        clay.addStretch(1)
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
+
+        # Sticky bottom action bar
+        nav_row = QHBoxLayout()
+        self.btn_prev = QPushButton("← Назад")
+        self.btn_prev.clicked.connect(self.action_prev_doc)
+        self.btn_next = QPushButton("Вперёд →")
+        self.btn_next.clicked.connect(self.action_next_doc)
+        nav_row.addWidget(self.btn_prev)
+        nav_row.addWidget(self.btn_next)
+        outer.addLayout(nav_row)
+
+        self.btn_save_next = QPushButton("✔ Принять и сохранить (Enter)")
+        self.btn_save_next.setObjectName("successBtn")
+        self.btn_save_next.clicked.connect(self.action_save_and_next)
+        outer.addWidget(self.btn_save_next)
+
+        self.btn_skip = QPushButton("Пропустить (Space)")
+        self.btn_skip.clicked.connect(self.action_skip_doc)
+        outer.addWidget(self.btn_skip)
+
+        return panel
+
+    def _build_status_bar(self) -> QWidget:
+        bar = QWidget()
+        bar.setObjectName("statusBarPanel")
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(12, 6, 12, 6)
+        lay.setSpacing(12)
+
+        self.lbl_status = QLabel("Готов к работе. Откройте папку со сканами или перетащите её в окно.")
+        lay.addWidget(self.lbl_status, 1)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setMinimumWidth(220)
+        self.progress_bar.setMaximumWidth(320)
+        self.progress_bar.setValue(0)
+        lay.addWidget(self.progress_bar)
+
+        self.lbl_counters = QLabel("Готово: 0 • Проверка: 0 • Ошибки: 0")
+        self.lbl_counters.setObjectName("sectionHint")
+        lay.addWidget(self.lbl_counters)
+
+        lbl_keys = QLabel("Q/E: ±90°  •  Enter: принять  •  F: проверка  •  G: сетка")
+        lbl_keys.setObjectName("sectionHint")
+        lay.addWidget(lbl_keys)
+
+        return bar
+
+    def _setup_shortcuts(self) -> None:
+        QShortcut(QKeySequence("Q"), self, self.action_rotate_ccw_shortcut)
+        QShortcut(QKeySequence("E"), self, self.action_rotate_cw_shortcut)
+        QShortcut(QKeySequence("R"), self, lambda: self.action_rotate_step(180))
+        QShortcut(QKeySequence("G"), self, self.preview_widget.toggle_grid)
+        QShortcut(QKeySequence("F"), self, lambda: self._set_filter("review"))
+        QShortcut(QKeySequence("Return"), self, self.action_save_and_next)
+        QShortcut(QKeySequence("Enter"), self, self.action_save_and_next)
+        QShortcut(QKeySequence("Space"), self, self.action_skip_doc)
+        QShortcut(QKeySequence("Left"), self, self.action_prev_doc)
+        QShortcut(QKeySequence("Right"), self, self.action_next_doc)
+
+    def action_rotate_ccw_shortcut(self) -> None:
+        if not isinstance(self.focusWidget(), QLineEdit):
+            self.action_rotate_step(-90)
+
+    def action_rotate_cw_shortcut(self) -> None:
+        if not isinstance(self.focusWidget(), QLineEdit):
+            self.action_rotate_step(90)
+
+    # ---------------- Theme & Settings Sync ----------------
+
+    def _apply_theme(self, theme: str) -> None:
+        self.settings.theme = "light" if theme == "light" else "dark"
+        self.setStyleSheet(get_stylesheet(self.settings.theme))
+        self.btn_theme.setText("Светлая" if self.settings.theme == "dark" else "Тёмная")
+
+    def action_toggle_theme(self) -> None:
+        new_theme = "light" if self.settings.theme == "dark" else "dark"
+        self._apply_theme(new_theme)
+        save_settings(self.settings)
+
+    def _sync_controls_from_settings(self) -> None:
+        self._updating_controls = True
+        try:
+            self.cmb_engine.setCurrentIndex(max(0, self.cmb_engine.findData(self.settings.engine_mode.value)))
+            self.cmb_color.setCurrentIndex(max(0, self.cmb_color.findData(self.settings.color_mode.value)))
+            self.cmb_sensitivity.setCurrentIndex(max(0, self.cmb_sensitivity.findData(self.settings.sensitivity.value)))
+            self.cmb_layout.setCurrentIndex(max(0, self.cmb_layout.findData(self.settings.layout_mode)))
+            self.spin_margins.setValue(self.settings.margins_mm)
+            self.cmb_format.setCurrentIndex(max(0, self.cmb_format.findData(self.settings.output_format.value)))
+            self.chk_ai.setChecked(self.settings.enable_ai_orientation)
+            self.spin_ai_conf.setValue(int(round(self.settings.ai_confidence_threshold * 100)))
+            self.chk_deskew.setChecked(self.settings.enable_deskew)
+            self.chk_crop.setChecked(self.settings.enable_crop)
+            self.chk_auto_pdf.setChecked(self.settings.auto_pdf_per_folder)
+            self.spin_workers.setValue(self.settings.max_workers)
+            self.txt_st_path.setText(self.settings.scantailor_cli_path)
+        finally:
+            self._updating_controls = False
+
+    def _on_setting_changed(self) -> None:
+        if self._updating_controls:
+            return
+        self.settings.engine_mode = EngineMode(self.cmb_engine.currentData())
+        self.settings.color_mode = ColorMode(self.cmb_color.currentData())
+        self.settings.sensitivity = ContentSensitivity(self.cmb_sensitivity.currentData())
+        self.settings.layout_mode = str(self.cmb_layout.currentData())
+        self.settings.margins_mm = float(self.spin_margins.value())
+        self.settings.output_format = OutputFormat(self.cmb_format.currentData())
+        self.settings.enable_ai_orientation = self.chk_ai.isChecked()
+        self.settings.ai_confidence_threshold = float(self.spin_ai_conf.value()) / 100.0
+        self.settings.enable_deskew = self.chk_deskew.isChecked()
+        self.settings.enable_crop = self.chk_crop.isChecked()
+        self.settings.auto_pdf_per_folder = self.chk_auto_pdf.isChecked()
+        self.settings.max_workers = int(self.spin_workers.value())
+
+        save_settings(self.settings)
+        self._refresh_engine_pill()
+        self._update_all_output_paths()
+        if self._current_record() is not None and not self._is_batch_running:
+            self._schedule_preview(delay_ms=100, force_fast=True)
+
+    def _on_st_path_edited(self) -> None:
+        self.settings.scantailor_cli_path = self.txt_st_path.text().strip()
+        save_settings(self.settings)
+        self._refresh_engine_pill()
+
+    def action_browse_scantailor(self) -> None:
+        flt = "Исполняемые файлы (*.exe);;Все файлы (*)" if sys.platform == "win32" else "Все файлы (*)"
+        path, _ = QFileDialog.getOpenFileName(self, "Укажите scantailor-cli", "", flt)
+        if path:
+            self.txt_st_path.setText(path)
+            self._on_st_path_edited()
+
+    def _refresh_engine_pill(self) -> None:
+        text, st_ready = self.pipeline.get_engine_status(self.settings)
+        self.lbl_engine_pill.setText(text)
+        self.lbl_engine_pill.setObjectName("enginePillOk" if st_ready else "enginePillFallback")
+        self.lbl_engine_pill.style().unpolish(self.lbl_engine_pill)
+        self.lbl_engine_pill.style().polish(self.lbl_engine_pill)
+
+    # ---------------- Drag & Drop ----------------
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        urls = event.mimeData().urls()
+        if not urls:
+            return
+        paths = [u.toLocalFile() for u in urls if u.toLocalFile()]
+        if not paths:
+            return
+        if len(paths) == 1 and Path(paths[0]).is_dir():
+            self.load_folder(paths[0])
+        else:
+            collected: list[str] = []
+            for p in paths:
+                pp = Path(p)
+                if pp.is_dir():
+                    collected.extend(discover_image_files(pp))
+                elif pp.is_file() and pp.suffix.lower() in SUPPORTED_IMAGE_EXTS:
+                    collected.append(str(pp))
+            if collected:
+                collected.sort(key=natural_sort_key)
+                self.load_files(collected, input_root=None)
+
+    # ---------------- Loading Folders & Files ----------------
+
+    def action_open_folder(self) -> None:
+        start = self.settings.last_input_dir or str(Path.cwd())
+        folder = QFileDialog.getExistingDirectory(self, "Выберите папку со сканами дел", start)
+        if folder:
+            self.load_folder(folder)
+
+    def action_open_files(self) -> None:
+        start = self.settings.last_input_dir or str(Path.cwd())
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Выберите файлы изображений",
+            start,
+            "Изображения (*.jpg *.jpeg *.png *.tif *.tiff *.bmp *.webp)",
+        )
+        if files:
+            files.sort(key=natural_sort_key)
+            self.load_files(files, input_root=str(Path(files[0]).parent))
+
+    def action_select_output_dir(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Выберите папку для сохранения результатов", self.output_dir)
+        if folder:
+            self.output_dir = folder
+            self.settings.last_output_dir = folder
+            save_settings(self.settings)
+            self.btn_out_dir.setToolTip(folder)
+            self.lbl_paths_hint.setText(f"Вывод: {folder}")
+            self._update_all_output_paths()
+
+    def action_open_output_dir(self) -> None:
+        Path(self.output_dir).mkdir(parents=True, exist_ok=True)
+        try:
+            if sys.platform == "win32":
+                os.startfile(self.output_dir)  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", self.output_dir])
+            else:
+                subprocess.Popen(["xdg-open", self.output_dir])
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка", f"Не удалось открыть папку:\n{exc}")
+
+    def load_folder(self, folder: str, auto_resume_prompt: bool = True) -> None:
+        files = discover_image_files(folder)
+        if not files:
+            QMessageBox.warning(self, "Пустая папка", "В выбранной папке и подпапках не найдены изображения.")
+            return
+        self.settings.last_input_dir = folder
+        # Default sibling output folder when none explicitly chosen or previous belongs elsewhere
+        default_out = str(Path(folder).parent / f"{Path(folder).name}_готово")
+        self.output_dir = default_out
+        self.settings.last_output_dir = default_out
+        save_settings(self.settings)
+        self.btn_out_dir.setToolTip(self.output_dir)
+        self.lbl_paths_hint.setText(f"Вывод: {self.output_dir}")
+
+        self.load_files(files, input_root=folder, auto_resume_prompt=auto_resume_prompt)
+
+    def load_files(self, files: list[str], input_root: str | None = None, auto_resume_prompt: bool = True) -> None:
+        self.input_root = input_root
+        self.records.clear()
+        self._record_idx_by_normpath.clear()
+
+        store = BatchCheckpointStore(self.output_dir)
+        saved_map: dict[str, DocumentRecord] = {}
+        if store.exists():
+            loaded = store.load()
+            done_hits = sum(
+                1 for fp in files
+                if os.path.normcase(os.path.normpath(fp)) in loaded
+                and loaded[os.path.normcase(os.path.normpath(fp))].status != DocStatus.PENDING
+            )
+            if done_hits > 0:
+                if auto_resume_prompt:
+                    ans = QMessageBox.question(
+                        self,
+                        "Найден сохранённый прогресс",
+                        f"В папке вывода найдено уже обработанных записей: {done_hits} из {len(files)}.\n\n"
+                        "Загрузить статусы и продолжить с места остановки?",
+                    )
+                    if ans == QMessageBox.StandardButton.Yes:
+                        saved_map = loaded
+                else:
+                    saved_map = loaded
+
+        for idx, fp in enumerate(files):
+            norm_k = os.path.normcase(os.path.normpath(fp))
+            rel, out_path = ensure_output_path(
+                fp,
+                self.input_root,
+                self.output_dir,
+                self.settings.output_format,
+                preserve_structure=self.settings.preserve_folder_structure,
+            )
+            if norm_k in saved_map:
+                rec = saved_map[norm_k]
+                rec.input_path = fp
+                rec.rel_path = rel
+                rec.output_path = out_path
+            else:
+                rec = DocumentRecord(input_path=fp, rel_path=rel, output_path=out_path)
+            self.records.append(rec)
+            self._record_idx_by_normpath[norm_k] = idx
+
+        self._active_filter = "all"
+        self.btn_flt_all.setChecked(True)
+        self.btn_flt_review.setChecked(False)
+        self.btn_flt_ok.setChecked(False)
+        self.btn_flt_err.setChecked(False)
+
+        self._refresh_filter_counts()
+        self._rebuild_doc_list()
+        self.lbl_status.setText(f"Загружено документов: {len(self.records)}")
+        if self.list_docs.count() > 0:
+            self.list_docs.setCurrentRow(0)
+
+    def _update_all_output_paths(self) -> None:
+        for rec in self.records:
+            rel, out_path = ensure_output_path(
+                rec.input_path,
+                self.input_root,
+                self.output_dir,
+                self.settings.output_format,
+                preserve_structure=self.settings.preserve_folder_structure,
+            )
+            rec.rel_path = rel
+            rec.output_path = out_path
+
+    # ---------------- Queue List & Filtering ----------------
+
+    def _matches_filter(self, rec: DocumentRecord, needle: str) -> bool:
+        if needle and needle not in rec.rel_path.lower():
+            return False
+        if self._active_filter == "review":
+            return rec.status == DocStatus.NEEDS_REVIEW
+        if self._active_filter == "ok":
+            return rec.status in (DocStatus.OK, DocStatus.APPROVED)
+        if self._active_filter == "error":
+            return rec.status == DocStatus.ERROR
+        return True
+
+    def _set_filter(self, key: str) -> None:
+        self._active_filter = key
+        self.btn_flt_all.setChecked(key == "all")
+        self.btn_flt_review.setChecked(key == "review")
+        self.btn_flt_ok.setChecked(key == "ok")
+        self.btn_flt_err.setChecked(key == "error")
+        self._rebuild_doc_list()
+
+    def _format_item_text(self, rec: DocumentRecord) -> tuple[str, QColor, str]:
+        sym, color = _status_badge(rec.status)
+        extras: list[str] = []
+        eff_rot = rec.effective_rotation_90()
+        if eff_rot:
+            extras.append(f"↻{eff_rot}°")
+        eff_ang = rec.effective_deskew_angle()
+        if abs(eff_ang) >= 0.15:
+            extras.append(f"{eff_ang:+.1f}°")
+        if rec.overrides.has_any():
+            extras.append("ручн.")
+        suffix = f"  [{' '.join(extras)}]" if extras else ""
+        tooltip = f"{rec.rel_path}\nСтатус: {rec.status.label}"
+        if rec.review_reasons:
+            tooltip += "\n" + "\n".join(f"• {r}" for r in rec.review_reasons)
+        if rec.error_message:
+            tooltip += f"\nОшибка: {rec.error_message}"
+        return f"{sym}  {rec.rel_path}{suffix}", QColor(color), tooltip
+
+    def _rebuild_doc_list(self) -> None:
+        needle = self.txt_search.text().strip().lower()
+        keep_idx = self._current_record_idx
+        self.list_docs.blockSignals(True)
+        self.list_docs.clear()
+        row_to_select = -1
+        for idx, rec in enumerate(self.records):
+            if not self._matches_filter(rec, needle):
+                continue
+            txt, color, tip = self._format_item_text(rec)
+            item = QListWidgetItem(txt)
+            item.setData(Qt.ItemDataRole.UserRole, idx)
+            item.setForeground(color)
+            item.setToolTip(tip)
+            self.list_docs.addItem(item)
+            if idx == keep_idx:
+                row_to_select = self.list_docs.count() - 1
+        self.list_docs.blockSignals(False)
+
+        if row_to_select >= 0:
+            self.list_docs.setCurrentRow(row_to_select)
+        elif self.list_docs.count() > 0:
+            self.list_docs.setCurrentRow(0)
+
+    def _update_single_list_item(self, rec_idx: int) -> None:
+        rec = self.records[rec_idx]
+        txt, color, tip = self._format_item_text(rec)
+        for row in range(self.list_docs.count()):
+            item = self.list_docs.item(row)
+            if item.data(Qt.ItemDataRole.UserRole) == rec_idx:
+                item.setText(txt)
+                item.setForeground(color)
+                item.setToolTip(tip)
+                break
+
+    def _refresh_filter_counts(self) -> None:
+        total = len(self.records)
+        rev = sum(1 for r in self.records if r.status == DocStatus.NEEDS_REVIEW)
+        ok = sum(1 for r in self.records if r.status in (DocStatus.OK, DocStatus.APPROVED))
+        err = sum(1 for r in self.records if r.status == DocStatus.ERROR)
+        self.btn_flt_all.setText(f"Все ({total})")
+        self.btn_flt_review.setText(f"Пров. ({rev})")
+        self.btn_flt_ok.setText(f"Готово ({ok})")
+        self.btn_flt_err.setText(f"Ош. ({err})")
+        self.lbl_counters.setText(f"Готово: {ok} • Проверка: {rev} • Ошибки: {err}")
+
+    def _current_record(self) -> DocumentRecord | None:
+        if 0 <= self._current_record_idx < len(self.records):
+            return self.records[self._current_record_idx]
+        return None
+
+    def _on_list_selection_changed(self, current: QListWidgetItem | None, _prev) -> None:
+        if current is None:
+            return
+        rec_idx = int(current.data(Qt.ItemDataRole.UserRole))
+        if rec_idx == self._current_record_idx:
+            return
+        self._current_record_idx = rec_idx
+        self._load_current_record(reset_view=True)
+
+    # ---------------- Preview & Manual Editing ----------------
+
+    def _load_current_record(self, reset_view: bool = False) -> None:
+        rec = self._current_record()
+        if rec is None:
+            return
+        if self._cached_source_path != rec.input_path:
+            self._cached_source_bgr = read_image(rec.input_path)
+            self._cached_source_path = rec.input_path
+        self._sync_manual_controls(rec)
+        self._update_review_banner(rec)
+        self._schedule_preview(delay_ms=0, force_fast=True, reset_view=reset_view)
+
+    def _sync_manual_controls(self, rec: DocumentRecord) -> None:
+        self._updating_controls = True
+        try:
+            ang = rec.effective_deskew_angle()
+            self.spin_angle.setValue(ang)
+            self.slider_angle.setValue(int(round(ang * 10)))
+            conf_pct = f"{rec.orientation_confidence * 100:.0f}%" if rec.orientation_confidence > 0 else "—"
+            self.lbl_page_info.setText(
+                f"{rec.rel_path}\n"
+                f"ИИ поворот: {rec.detected_rotation_90}° (увер. {conf_pct})  •  Наклон: {rec.detected_skew_angle:+.1f}°\n"
+                f"DPI: {rec.source_dpi}  •  Движок: {rec.engine_used or '—'}"
+            )
+        finally:
+            self._updating_controls = False
+
+    def _update_review_banner(self, rec: DocumentRecord) -> None:
+        if rec.status == DocStatus.NEEDS_REVIEW and rec.review_reasons:
+            self.lbl_review_banner.setText("Требуется проверка: " + "  •  ".join(rec.review_reasons))
+            self.review_banner.setVisible(True)
+        elif rec.status == DocStatus.ERROR and rec.error_message:
+            self.lbl_review_banner.setText(f"Ошибка: {rec.error_message}")
+            self.review_banner.setVisible(True)
+        else:
+            self.review_banner.setVisible(False)
+
+    def _schedule_preview(self, delay_ms: int = 90, force_fast: bool = True, reset_view: bool = False) -> None:
+        self._pending_force_fast = force_fast
+        self._pending_reset_view = reset_view
+        if delay_ms <= 0:
+            self._preview_debounce.stop()
+            self._run_preview_now()
+        else:
+            self._preview_debounce.start(delay_ms)
+
+    def _run_preview_now(self) -> None:
+        rec = self._current_record()
+        if rec is None:
+            return
+        self._preview_seq += 1
+        seq_id = self._preview_seq
+        force_fast = getattr(self, "_pending_force_fast", True)
+        reset_view = getattr(self, "_pending_reset_view", False)
+
+        # Keep strong reference until thread fully finishes to avoid premature QThread destruction
+        thread = QThread()
+        task = PreviewTask(
+            seq_id=seq_id,
+            pipeline=self.pipeline,
+            record=rec,
+            settings=self.settings,
+            save_output=False,
+            force_fast=force_fast,
+            cached_source_bgr=self._cached_source_bgr if self._cached_source_path == rec.input_path else None,
+        )
+        task.moveToThread(thread)
+        thread.started.connect(task.run)
+        task.finished.connect(lambda sid, res, rv=reset_view: self._on_preview_done(sid, res, rv))
+        task.failed.connect(self._on_preview_failed)
+        task.finished.connect(thread.quit)
+        task.failed.connect(thread.quit)
+
+        def _cleanup_thread(t: QThread = thread, w: PreviewTask = task) -> None:
+            self._active_preview_threads.discard(t)
+            w.deleteLater()
+            t.deleteLater()
+
+        thread.finished.connect(_cleanup_thread)
+        self._active_preview_threads.add(thread)
+        self._preview_thread = thread
+        self._preview_worker = task
+        thread.start()
+
+    def _on_preview_done(self, seq_id: int, res: PreviewResult, reset_view: bool) -> None:
+        if seq_id != self._preview_seq:
+            return
+        self._cached_aligned_bgr = res.aligned_bgr
+        oh, ow = res.output_bgr.shape[:2]
+        meta = f"{ow}×{oh} px  •  {res.engine_label}  •  {res.record.processing_ms:.0f} мс"
+        self.preview_widget.set_images(
+            aligned_bgr=res.aligned_bgr,
+            output_bgr=res.output_bgr,
+            crop_norm=res.crop_box_norm,
+            meta_text=meta,
+            reset_view=reset_view,
+        )
+        self._sync_manual_controls(res.record)
+        self._update_review_banner(res.record)
+        self._update_single_list_item(self._current_record_idx)
+
+    def _on_preview_failed(self, seq_id: int, err: str) -> None:
+        if seq_id != self._preview_seq:
+            return
+        self.lbl_status.setText(f"Ошибка предпросмотра: {err}")
+
+    def _on_angle_slider_changed(self, value: int) -> None:
+        if self._updating_controls:
+            return
+        deg = value / 10.0
+        self._updating_controls = True
+        self.spin_angle.setValue(deg)
+        self._updating_controls = False
+        rec = self._current_record()
+        if rec is not None:
+            rec.overrides.deskew_angle = deg
+            self._schedule_preview(delay_ms=70, force_fast=True)
+
+    def _on_angle_spin_changed(self, deg: float) -> None:
+        if self._updating_controls:
+            return
+        self._updating_controls = True
+        self.slider_angle.setValue(int(round(deg * 10)))
+        self._updating_controls = False
+        rec = self._current_record()
+        if rec is not None:
+            rec.overrides.deskew_angle = float(deg)
+            self._schedule_preview(delay_ms=70, force_fast=True)
+
+    def action_rotate_step(self, delta_cw: int) -> None:
+        rec = self._current_record()
+        if rec is None:
+            return
+        base = rec.effective_rotation_90()
+        rec.overrides.rotation_90 = (base + delta_cw) % 360
+        # Reset crop box because aspect ratio flipped
+        if delta_cw % 180 != 0:
+            rec.overrides.crop_box_norm = None
+        self._schedule_preview(delay_ms=0, force_fast=True, reset_view=True)
+
+    def action_reset_angle_auto(self) -> None:
+        rec = self._current_record()
+        if rec is None:
+            return
+        rec.overrides.deskew_angle = None
+        self._schedule_preview(delay_ms=0, force_fast=True)
+
+    def action_auto_crop(self) -> None:
+        rec = self._current_record()
+        if rec is None:
+            return
+        rec.overrides.disable_crop = False
+        rec.overrides.crop_box_norm = None
+        self._schedule_preview(delay_ms=0, force_fast=True)
+
+    def action_full_page(self) -> None:
+        rec = self._current_record()
+        if rec is None:
+            return
+        rec.overrides.disable_crop = True
+        rec.overrides.crop_box_norm = (0.0, 0.0, 1.0, 1.0)
+        self._schedule_preview(delay_ms=0, force_fast=True)
+
+    def action_reset_overrides(self) -> None:
+        rec = self._current_record()
+        if rec is None:
+            return
+        rec.overrides.clear()
+        self._schedule_preview(delay_ms=0, force_fast=True, reset_view=True)
+
+    def _on_canvas_crop_changed(self, x: float, y: float, w: float, h: float) -> None:
+        if self._cached_aligned_bgr is None:
+            return
+        ah, aw = self._cached_aligned_bgr.shape[:2]
+        x1 = max(0, min(aw - 1, int(round(x * aw))))
+        y1 = max(0, min(ah - 1, int(round(y * ah))))
+        x2 = max(x1 + 1, min(aw, int(round((x + w) * aw))))
+        y2 = max(y1 + 1, min(ah, int(round((y + h) * ah))))
+        cropped = self._cached_aligned_bgr[y1:y2, x1:x2]
+        rec = self._current_record()
+        eff_color = (rec.overrides.color_mode if rec else None) or self.settings.color_mode
+        # Live fast crop preview (full color filter applied on release)
+        out_live = cropped if eff_color == ColorMode.NATURAL else self.pipeline.opencv.apply_color_mode(cropped, eff_color)
+        self.preview_widget.canvas_result.set_image(out_live, reset_view=False)
+
+    def _on_canvas_crop_committed(self, x: float, y: float, w: float, h: float) -> None:
+        rec = self._current_record()
+        if rec is None:
+            return
+        rec.overrides.disable_crop = False
+        rec.overrides.crop_box_norm = (x, y, w, h)
+        self._schedule_preview(delay_ms=40, force_fast=True)
+
+    # ---------------- Navigation & Save ----------------
+
+    def action_prev_doc(self) -> None:
+        row = self.list_docs.currentRow()
+        if row > 0:
+            self.list_docs.setCurrentRow(row - 1)
+
+    def action_next_doc(self) -> None:
+        row = self.list_docs.currentRow()
+        if 0 <= row < self.list_docs.count() - 1:
+            self.list_docs.setCurrentRow(row + 1)
+
+    def action_skip_doc(self) -> None:
+        rec = self._current_record()
+        if rec is None:
+            return
+        if rec.status == DocStatus.PENDING:
+            rec.status = DocStatus.SKIPPED
+            self._update_single_list_item(self._current_record_idx)
+            BatchCheckpointStore(self.output_dir).append(rec)
+            self._refresh_filter_counts()
+        self.action_next_doc()
+
+    def action_save_and_next(self) -> None:
+        rec = self._current_record()
+        if rec is None or self._is_batch_running:
+            return
+        if not rec.output_path:
+            rel, out_path = ensure_output_path(
+                rec.input_path,
+                self.input_root,
+                self.output_dir,
+                self.settings.output_format,
+                preserve_structure=self.settings.preserve_folder_structure,
+            )
+            rec.rel_path = rel
+            rec.output_path = out_path
+
+        try:
+            rec.status = DocStatus.APPROVED
+            res = self.pipeline.process_file(
+                rec,
+                self.settings,
+                save_output=True,
+                force_preview_fast=False,
+                cached_source_bgr=self._cached_source_bgr if self._cached_source_path == rec.input_path else None,
+            )
+            rec.status = DocStatus.APPROVED
+            BatchCheckpointStore(self.output_dir).append(rec)
+            self._on_preview_done(self._preview_seq, res, reset_view=False)
+            self._refresh_filter_counts()
+            self.lbl_status.setText(f"Сохранено: {Path(rec.output_path).name}")
+            self.action_next_doc()
+        except Exception as exc:
+            QMessageBox.critical(self, "Ошибка сохранения", str(exc))
+
+    # ---------------- Batch Processing ----------------
+
+    def action_start_batch(self) -> None:
+        if not self.records:
+            QMessageBox.warning(self, "Нет файлов", "Сначала откройте папку или выберите файлы со сканами.")
+            return
+        if self._is_batch_running:
+            return
+
+        done_already = sum(1 for r in self.records if r.status in (DocStatus.OK, DocStatus.APPROVED) and Path(r.output_path).is_file())
+        remaining = len(self.records) - done_already
+        if remaining == 0:
+            ans = QMessageBox.question(
+                self,
+                "Всё уже обработано",
+                f"Все {len(self.records)} файлов уже сохранены в папке вывода.\nПерезапустить обработку заново?",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+            resume = False
+            for r in self.records:
+                r.status = DocStatus.PENDING
+                r.review_reasons.clear()
+        else:
+            resume = True
+            msg = (
+                f"Всего файлов: {len(self.records)}\n"
+                f"К обработке: {remaining} (пропущено готовых: {done_already})\n"
+                f"Папка вывода:\n{self.output_dir}\n\n"
+                "Запустить пакетную обработку?"
+            )
+            ans = QMessageBox.question(self, "Подтверждение пакета", msg)
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+
+        self._set_batch_ui_state(running=True)
+        self.progress_bar.setMaximum(max(1, len(self.records)))
+        self.progress_bar.setValue(done_already)
+
+        self._batch_processor = BatchProcessor(self.pipeline)
+        self._batch_thread = QThread(self)
+        self._batch_worker = BatchWorker(
+            processor=self._batch_processor,
+            records=self.records,
+            settings=self.settings,
+            output_dir=self.output_dir,
+            input_root=self.input_root,
+            resume_from_checkpoint=resume,
+        )
+        self._batch_worker.moveToThread(self._batch_thread)
+        self._batch_thread.started.connect(self._batch_worker.run)
+        self._batch_worker.progress.connect(self._on_batch_progress)
+        self._batch_worker.finished.connect(self._on_batch_finished)
+        self._batch_worker.failed.connect(self._on_batch_failed)
+        self._batch_worker.finished.connect(self._batch_thread.quit)
+        self._batch_worker.failed.connect(self._batch_thread.quit)
+        self._batch_thread.finished.connect(self._batch_worker.deleteLater)
+        self._batch_thread.finished.connect(self._batch_thread.deleteLater)
+        self._batch_thread.start()
+
+    def action_toggle_pause(self) -> None:
+        if not self._batch_processor:
+            return
+        if self._batch_processor.is_paused:
+            self._batch_processor.resume()
+            self.btn_batch_pause.setText("Пауза")
+            self.lbl_status.setText("Обработка возобновлена…")
+        else:
+            self._batch_processor.pause()
+            self.btn_batch_pause.setText("Продолжить")
+            self.lbl_status.setText("Пауза. Нажмите «Продолжить» для возобновления.")
+
+    def action_stop_batch(self) -> None:
+        if self._batch_processor:
+            self._batch_processor.cancel()
+            self.lbl_status.setText("Останавливаем обработку (ждём завершения текущих страниц)…")
+
+    def _set_batch_ui_state(self, running: bool) -> None:
+        self._is_batch_running = running
+        self.btn_batch_start.setVisible(not running)
+        self.btn_batch_pause.setVisible(running)
+        self.btn_batch_pause.setText("Пауза")
+        self.btn_batch_stop.setVisible(running)
+        self.btn_open_folder.setEnabled(not running)
+        self.btn_open_files.setEnabled(not running)
+        self.btn_save_next.setEnabled(not running)
+        self.btn_pdf.setEnabled(not running)
+
+    def _on_batch_progress(self, prog: BatchProgress) -> None:
+        self.progress_bar.setMaximum(max(1, prog.total))
+        self.progress_bar.setValue(prog.done)
+        if prog.latest_record is not None:
+            k = os.path.normcase(os.path.normpath(prog.latest_record.input_path))
+            idx = self._record_idx_by_normpath.get(k)
+            if idx is not None:
+                self._update_single_list_item(idx)
+        if not self._counts_dirty_timer.isActive():
+            self._counts_dirty_timer.start()
+
+        if prog.phase == "pdf":
+            self.lbl_status.setText(prog.message or "Сборка PDF по папкам…")
+        else:
+            eta_str = _format_eta(prog.eta_sec) if prog.eta_sec > 0 else "…"
+            self.lbl_status.setText(
+                f"Обработка: {prog.done}/{prog.total}  •  {prog.pages_per_sec:.1f} стр/с  •  Осталось: {eta_str}"
+            )
+
+    def _on_batch_finished(self, prog: BatchProgress) -> None:
+        self._set_batch_ui_state(running=False)
+        self._batch_processor = None
+        self._refresh_filter_counts()
+        self._rebuild_doc_list()
+        if prog.phase == "cancelled":
+            self.lbl_status.setText(f"Остановлено: {prog.done}/{prog.total}. Прогресс сохранён.")
+            QMessageBox.information(self, "Остановлено", f"Обработано {prog.done} из {prog.total}.\nПри следующем запуске можно продолжить с места остановки.")
+        else:
+            self.lbl_status.setText(f"Готово: {prog.ok} успешно, {prog.review} на проверку, {prog.errors} ошибок.")
+            review_hint = (
+                f"\n\nОтмечено «На проверку»: {prog.review}. Нажмите F, чтобы просмотреть только их."
+                if prog.review > 0
+                else ""
+            )
+            QMessageBox.information(
+                self,
+                "Пакет завершён",
+                f"Успешно: {prog.ok}\nНа проверку: {prog.review}\nОшибок: {prog.errors}{review_hint}\n\n"
+                f"Папка вывода:\n{self.output_dir}",
+            )
+
+    def _on_batch_failed(self, err: str) -> None:
+        self._set_batch_ui_state(running=False)
+        self._batch_processor = None
+        QMessageBox.critical(self, "Ошибка пакетной обработки", err)
+
+    # ---------------- PDF Export ----------------
+
+    def action_export_single_pdf(self) -> None:
+        ready_paths = [
+            r.output_path for r in self.records
+            if r.output_path and Path(r.output_path).is_file()
+        ]
+        if not ready_paths:
+            QMessageBox.warning(self, "Нет готовых файлов", "Сначала обработайте хотя бы один документ.")
+            return
+        default_pdf = str(Path(self.output_dir) / "дело_готово.pdf")
+        pdf_path, _ = QFileDialog.getSaveFileName(self, "Сохранить PDF", default_pdf, "PDF (*.pdf)")
+        if not pdf_path:
+            return
+        if not pdf_path.lower().endswith(".pdf"):
+            pdf_path += ".pdf"
+        self._start_pdf_worker(mode="single", image_paths=ready_paths, pdf_path=pdf_path)
+
+    def action_export_folder_pdfs(self) -> None:
+        if not Path(self.output_dir).is_dir():
+            QMessageBox.warning(self, "Нет папки вывода", "Папка вывода ещё не создана.")
+            return
+        self._start_pdf_worker(mode="per_folder", output_root=self.output_dir)
+
+    def _start_pdf_worker(
+        self,
+        mode: str,
+        image_paths: list[str] | None = None,
+        pdf_path: str = "",
+        output_root: str = "",
+    ) -> None:
+        self.btn_pdf.setEnabled(False)
+        self.lbl_status.setText("Сборка PDF…")
+        self._pdf_thread = QThread(self)
+        self._pdf_worker = PdfWorker(
+            mode=mode,
+            image_paths=image_paths,
+            pdf_path=pdf_path,
+            output_root=output_root,
+            jpeg_quality=self.settings.jpeg_quality,
+        )
+        self._pdf_worker.moveToThread(self._pdf_thread)
+        self._pdf_thread.started.connect(self._pdf_worker.run)
+        self._pdf_worker.progress.connect(lambda i, t, p: self.lbl_status.setText(f"Сборка PDF: {i}/{t} ({Path(p).name})"))
+        self._pdf_worker.finished.connect(self._on_pdf_done)
+        self._pdf_worker.failed.connect(self._on_pdf_failed)
+        self._pdf_worker.finished.connect(self._pdf_thread.quit)
+        self._pdf_worker.failed.connect(self._pdf_thread.quit)
+        self._pdf_thread.finished.connect(self._pdf_worker.deleteLater)
+        self._pdf_thread.finished.connect(self._pdf_thread.deleteLater)
+        self._pdf_thread.start()
+
+    def _on_pdf_done(self, msg: str) -> None:
+        self.btn_pdf.setEnabled(True)
+        self.lbl_status.setText("Сборка PDF завершена")
+        QMessageBox.information(self, "PDF готов", msg)
+
+    def _on_pdf_failed(self, err: str) -> None:
+        self.btn_pdf.setEnabled(True)
+        self.lbl_status.setText("Ошибка сборки PDF")
+        QMessageBox.critical(self, "Ошибка PDF", err)
+
+    # ---------------- Shutdown ----------------
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self._is_batch_running and self._batch_processor:
+            ans = QMessageBox.question(
+                self,
+                "Идёт обработка",
+                "Пакетная обработка ещё выполняется. Остановить её и сохранить прогресс перед выходом?",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self._batch_processor.cancel()
+            if self._batch_thread is not None and self._batch_thread.isRunning():
+                self._batch_thread.wait(5000)
+
+        for t in list(self._active_preview_threads):
+            if t.isRunning():
+                t.quit()
+                t.wait(2500)
+        self._active_preview_threads.clear()
+
+        if self._pdf_thread is not None and self._pdf_thread.isRunning():
+            self._pdf_thread.quit()
+            self._pdf_thread.wait(2500)
+
+        save_settings(self.settings)
+        super().closeEvent(event)
+
+
+def launch_app() -> int:
+    QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
+    win = MainWindow()
+    win.show()
+    return app.exec()

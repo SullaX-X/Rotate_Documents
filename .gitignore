@@ -1,0 +1,54 @@
+# Local user documents and sensitive folders (NEVER commit)
+Rotate image/
+готовые_документы/
+*_готово/
+bin/
+installers/
+samples/
+test_data/
+
+# Images, scans, PDFs, archives, and executables
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.tif
+*.tiff
+*.webp
+*.gif
+*.pdf
+*.zip
+*.rar
+*.7z
+*.exe
+*.dll
+*.msi
+*.dmg
+
+# Python / virtualenv / bytecode
+venv/
+.venv*/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Build outputs
+dist/
+build/ArchiveScanPro/
+*.spec.bak
+
+# App runtime state & logs
+settings.json
+.archivescan_state.jsonl
+.~tmp_*
+*.log
+logs/
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
