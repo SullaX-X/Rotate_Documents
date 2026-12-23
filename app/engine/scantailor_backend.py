@@ -143,9 +143,22 @@ class ScanTailorBackend:
             in_dir.mkdir(parents=True, exist_ok=True)
             out_dir.mkdir(parents=True, exist_ok=True)
 
+            work_img = img_bgr
+            if manual_crop_px is not None and not (disable_crop or not settings.enable_crop):
+                ih, iw = img_bgr.shape[:2]
+                cx, cy, cw, ch = manual_crop_px
+                x1 = max(0, min(iw - 1, int(cx)))
+                y1 = max(0, min(ih - 1, int(cy)))
+                x2 = max(x1 + 1, min(iw, int(cx + cw)))
+                y2 = max(y1 + 1, min(ih, int(cy + ch)))
+                work_img = img_bgr[y1:y2, x1:x2]
+
             in_file = in_dir / "page.tif"
-            if not save_image(in_file, img_bgr, OutputFormat.TIFF, dpi=dpi):
+            if not save_image(in_file, work_img, OutputFormat.TIFF, dpi=dpi):
                 raise RuntimeError("Не удалось сохранить временный TIFF для ScanTailor")
+
+            crop_disabled = bool(disable_crop or not settings.enable_crop or manual_crop_px is not None)
+            margins_val = 0.0 if crop_disabled else settings.margins_mm
 
             cmd = [
                 str(exe_path),
@@ -154,7 +167,7 @@ class ScanTailorBackend:
                 f"--layout={settings.layout_mode}",
                 f"--dpi={dpi}",
                 f"--output-dpi={dpi}",
-                f"--margins={settings.margins_mm:.1f}",
+                f"--margins={margins_val:.1f}",
                 "--alignment=center",
             ]
 
@@ -167,12 +180,10 @@ class ScanTailorBackend:
             else:
                 cmd.append("--rotate=0")
 
-            h, w = img_bgr.shape[:2]
-            if disable_crop or not settings.enable_crop:
-                cmd.append(f"--content-box=0x0:{w}x{h}")
-            elif manual_crop_px is not None:
-                cx, cy, cw, ch = manual_crop_px
-                cmd.append(f"--content-box={cx}x{cy}:{cw}x{ch}")
+            # ScanTailor 0.9.11.1 does not interpret --content-box in raw image pixels,
+            # which causes it to crop a tiny top-left corner. Never pass raw pixel --content-box.
+            if crop_disabled:
+                cmd.append("--content-detection=cautious")
             else:
                 cmd.append(f"--content-detection={settings.sensitivity.value}")
 
@@ -209,6 +220,18 @@ class ScanTailorBackend:
             result = read_image(out_tiffs[0])
             if result is None:
                 raise RuntimeError("Не удалось прочитать результат ScanTailor")
+
+            in_h, in_w = work_img.shape[:2]
+            out_h, out_w = result.shape[:2]
+            area_ratio = (float(max(1, out_w * out_h))) / float(max(1, in_w * in_h))
+            if area_ratio < 0.35:
+                raise RuntimeError(
+                    f"ScanTailor обрезал слишком большую область ({area_ratio * 100:.0f}% кадра)"
+                )
+            if crop_disabled and area_ratio < 0.75:
+                raise RuntimeError(
+                    f"ScanTailor сжал уже обрезанный кадр ({area_ratio * 100:.0f}% площади)"
+                )
 
             return result, {
                 "engine": "ScanTailor CLI",

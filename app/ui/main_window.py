@@ -123,6 +123,8 @@ class MainWindow(QMainWindow):
         self._batch_thread: QThread | None = None
         self._batch_worker: BatchWorker | None = None
         self._is_batch_running: bool = False
+        self._finish_after_batch: bool = False
+        self._open_folder_after_pdf: bool = False
         self._counts_dirty_timer = QTimer(self)
         self._counts_dirty_timer.setSingleShot(True)
         self._counts_dirty_timer.setInterval(250)
@@ -132,11 +134,15 @@ class MainWindow(QMainWindow):
         self._pdf_thread: QThread | None = None
         self._pdf_worker: PdfWorker | None = None
 
+        # Explicit settings dirty tracking (never auto-save silently)
+        self._saved_settings_snapshot: dict = self._settings_snapshot(self.settings)
+        self._settings_dirty: bool = False
+
         self._updating_controls: bool = False
 
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} — Умная обработка архивных документов")
         self.resize(1420, 880)
-        self.setMinimumSize(1080, 700)
+        self.setMinimumSize(1120, 720)
         self.setAcceptDrops(True)
 
         self._build_ui()
@@ -170,7 +176,7 @@ class MainWindow(QMainWindow):
         self.main_splitter.setStretchFactor(0, 0)
         self.main_splitter.setStretchFactor(1, 1)
         self.main_splitter.setStretchFactor(2, 0)
-        self.main_splitter.setSizes([305, 725, 350])
+        self.main_splitter.setSizes([290, 755, 375])
 
         center_layout.addWidget(self.main_splitter)
         outer.addWidget(center_wrap, 1)
@@ -190,13 +196,15 @@ class MainWindow(QMainWindow):
 
         lay.addSpacing(8)
 
-        self.btn_open_folder = QPushButton("Открыть папку")
+        self.btn_open_folder = QPushButton("Открыть")
+        self.btn_open_folder.setStyleSheet("padding: 6px 10px;")
         self.btn_open_folder.setToolTip("Открыть папку со сканами (или перетащите её прямо в окно)")
         self.btn_open_folder.clicked.connect(self.action_open_folder)
         lay.addWidget(self.btn_open_folder)
 
         self.btn_batch_start = QPushButton("▶ Обработать всё")
         self.btn_batch_start.setObjectName("primaryBtn")
+        self.btn_batch_start.setStyleSheet("padding: 6px 11px;")
         self.btn_batch_start.clicked.connect(self.action_start_batch)
         lay.addWidget(self.btn_batch_start)
 
@@ -212,7 +220,15 @@ class MainWindow(QMainWindow):
         self.btn_batch_stop.clicked.connect(self.action_stop_batch)
         lay.addWidget(self.btn_batch_stop)
 
-        self.btn_pdf = QPushButton("Собрать PDF ▾")
+        self.btn_reset_all = QPushButton("↺ Сбросить всё")
+        self.btn_reset_all.setStyleSheet("padding: 6px 10px;")
+        self.btn_reset_all.setToolTip("Сбросить все ручные правки, статусы и сохранённый прогресс")
+        self.btn_reset_all.clicked.connect(self.action_reset_all)
+        lay.addWidget(self.btn_reset_all)
+
+        self.btn_pdf = QPushButton("PDF ▾")
+        self.btn_pdf.setStyleSheet("padding: 6px 10px;")
+        self.btn_pdf.setToolTip("Собрать PDF из обработанных страниц")
         pdf_menu = QMenu(self)
         act_pdf_all = QAction("Текущий список в 1 PDF…", self)
         act_pdf_all.triggered.connect(self.action_export_single_pdf)
@@ -223,10 +239,18 @@ class MainWindow(QMainWindow):
         self.btn_pdf.setMenu(pdf_menu)
         lay.addWidget(self.btn_pdf)
 
-        self.btn_reveal_out = QPushButton("Открыть вывод")
+        self.btn_reveal_out = QPushButton("Вывод")
+        self.btn_reveal_out.setStyleSheet("padding: 6px 10px;")
         self.btn_reveal_out.setToolTip(self.output_dir)
         self.btn_reveal_out.clicked.connect(self.action_open_output_dir)
         lay.addWidget(self.btn_reveal_out)
+
+        self.btn_finish_case = QPushButton("✔ Завершить дело")
+        self.btn_finish_case.setObjectName("successBtn")
+        self.btn_finish_case.setStyleSheet("padding: 6px 11px;")
+        self.btn_finish_case.setToolTip("Очистить временный JSON-прогресс и открыть папку с готовыми документами")
+        self.btn_finish_case.clicked.connect(lambda: self.action_finish_case(interactive=True))
+        lay.addWidget(self.btn_finish_case)
 
         lay.addStretch(1)
 
@@ -323,17 +347,17 @@ class MainWindow(QMainWindow):
     def _build_right_panel(self) -> QWidget:
         panel = QWidget()
         panel.setObjectName("rightPanel")
-        panel.setMinimumWidth(342)
+        panel.setMinimumWidth(368)
         outer = QVBoxLayout(panel)
         outer.setContentsMargins(8, 8, 8, 8)
         outer.setSpacing(8)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.right_scroll = QScrollArea()
+        self.right_scroll.setWidgetResizable(True)
+        self.right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         content = QWidget()
         clay = QVBoxLayout(content)
-        clay.setContentsMargins(2, 0, 12, 4)
+        clay.setContentsMargins(2, 0, 14, 4)
         clay.setSpacing(8)
 
         # Group 1: Simple everyday settings (calm, minimal)
@@ -347,6 +371,20 @@ class MainWindow(QMainWindow):
             self.cmb_color.addItem(cm.label, cm.value)
         self.cmb_color.currentIndexChanged.connect(self._on_setting_changed)
         bform.addRow("Цвет / фон:", self.cmb_color)
+
+        gc_row = QHBoxLayout()
+        gc_row.setSpacing(6)
+        self.slider_global_contrast = QSlider(Qt.Orientation.Horizontal)
+        self.slider_global_contrast.setRange(-50, 100)
+        self.slider_global_contrast.setValue(0)
+        self.slider_global_contrast.setToolTip("Общий контраст для всех страниц (-50%…+100%)")
+        self.slider_global_contrast.valueChanged.connect(self._on_global_contrast_changed)
+        self.lbl_global_contrast = QLabel("0%")
+        self.lbl_global_contrast.setFixedWidth(48)
+        self.lbl_global_contrast.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        gc_row.addWidget(self.slider_global_contrast, 1)
+        gc_row.addWidget(self.lbl_global_contrast)
+        bform.addRow("Контраст:", gc_row)
 
         self.chk_ai = QCheckBox("Автоповорот (локальный ИИ)")
         self.chk_ai.toggled.connect(self._on_setting_changed)
@@ -403,6 +441,28 @@ class MainWindow(QMainWindow):
         self.slider_angle.setRange(-250, 250)  # tenths of a degree
         self.slider_angle.valueChanged.connect(self._on_angle_slider_changed)
         mlay.addWidget(self.slider_angle)
+
+        contrast_hdr = QHBoxLayout()
+        contrast_hdr.setSpacing(5)
+        contrast_hdr.addWidget(QLabel("Контраст:"))
+        self.spin_contrast = QSpinBox()
+        self.spin_contrast.setRange(-50, 100)
+        self.spin_contrast.setSingleStep(5)
+        self.spin_contrast.setSuffix(" %")
+        self.spin_contrast.setToolTip("Контраст только для текущей страницы")
+        self.spin_contrast.valueChanged.connect(self._on_contrast_spin_changed)
+        contrast_hdr.addWidget(self.spin_contrast, 1)
+        self.btn_reset_contrast = QPushButton("Авто")
+        self.btn_reset_contrast.setStyleSheet("padding: 5px 10px;")
+        self.btn_reset_contrast.setToolTip("Вернуть общий контраст для этой страницы")
+        self.btn_reset_contrast.clicked.connect(self.action_reset_contrast_auto)
+        contrast_hdr.addWidget(self.btn_reset_contrast)
+        mlay.addLayout(contrast_hdr)
+
+        self.slider_contrast = QSlider(Qt.Orientation.Horizontal)
+        self.slider_contrast.setRange(-50, 100)
+        self.slider_contrast.valueChanged.connect(self._on_contrast_slider_changed)
+        mlay.addWidget(self.slider_contrast)
 
         crop_row = QHBoxLayout()
         crop_row.setSpacing(5)
@@ -534,11 +594,23 @@ class MainWindow(QMainWindow):
         st_row.addWidget(btn_st_browse)
         adv_outer.addLayout(st_row)
 
+        settings_btn_row = QHBoxLayout()
+        settings_btn_row.setSpacing(6)
+        self.btn_save_settings = QPushButton("💾 Сохранить настройки")
+        self.btn_save_settings.setToolTip("Сохранить текущие параметры как настройки по умолчанию")
+        self.btn_save_settings.clicked.connect(self.action_save_settings)
+        self.btn_reset_settings = QPushButton("↺ По умолч.")
+        self.btn_reset_settings.setToolTip("Сбросить настройки к заводским значениям")
+        self.btn_reset_settings.clicked.connect(self.action_reset_settings)
+        settings_btn_row.addWidget(self.btn_save_settings, 1)
+        settings_btn_row.addWidget(self.btn_reset_settings)
+        adv_outer.addLayout(settings_btn_row)
+
         clay.addWidget(self.adv_panel)
 
         clay.addStretch(1)
-        scroll.setWidget(content)
-        outer.addWidget(scroll, 1)
+        self.right_scroll.setWidget(content)
+        outer.addWidget(self.right_scroll, 1)
 
         # Sticky bottom action bar
         nav_row = QHBoxLayout()
@@ -554,6 +626,11 @@ class MainWindow(QMainWindow):
         self.btn_save_next.setObjectName("successBtn")
         self.btn_save_next.clicked.connect(self.action_save_and_next)
         outer.addWidget(self.btn_save_next)
+
+        self.btn_save_all = QPushButton("💾 Сохранить всё")
+        self.btn_save_all.setToolTip("Сохранить все несохранённые и изменённые документы (с учётом ручных правок)")
+        self.btn_save_all.clicked.connect(lambda: self.action_save_all(skip_confirm=False))
+        outer.addWidget(self.btn_save_all)
 
         self.btn_skip = QPushButton("Пропустить (Space)")
         self.btn_skip.clicked.connect(self.action_skip_doc)
@@ -609,9 +686,34 @@ class MainWindow(QMainWindow):
 
     # ---------------- Theme & Settings Sync ----------------
 
+    @staticmethod
+    def _settings_snapshot(settings: AppSettings) -> dict:
+        data = settings.to_dict()
+        data.pop("last_input_dir", None)
+        data.pop("last_output_dir", None)
+        return data
+
+    def _refresh_settings_dirty_ui(self) -> None:
+        self._settings_dirty = self._settings_snapshot(self.settings) != self._saved_settings_snapshot
+        if self._settings_dirty:
+            self.btn_save_settings.setText("💾 Сохранить настройки *")
+            self.btn_save_settings.setObjectName("primaryBtn")
+        else:
+            self.btn_save_settings.setText("💾 Сохранить настройки")
+            self.btn_save_settings.setObjectName("")
+        self.btn_save_settings.style().unpolish(self.btn_save_settings)
+        self.btn_save_settings.style().polish(self.btn_save_settings)
+        expanded = self.btn_toggle_adv.isChecked()
+        arrow = "▾" if expanded else "▸"
+        suffix = " •" if self._settings_dirty else ""
+        self.btn_toggle_adv.setText(f"{arrow} Расширенные настройки{suffix}")
+
     def _on_toggle_advanced(self, expanded: bool) -> None:
         self.adv_panel.setVisible(expanded)
-        self.btn_toggle_adv.setText("▾ Расширенные настройки" if expanded else "▸ Расширенные настройки")
+        suffix = " •" if self._settings_dirty else ""
+        self.btn_toggle_adv.setText(("▾" if expanded else "▸") + f" Расширенные настройки{suffix}")
+        if expanded:
+            QTimer.singleShot(30, lambda: self.right_scroll.ensureWidgetVisible(self.btn_save_settings, 0, 24))
 
     def _apply_theme(self, theme: str) -> None:
         self.settings.theme = "light" if theme == "light" else "dark"
@@ -628,13 +730,41 @@ class MainWindow(QMainWindow):
     def action_toggle_theme(self) -> None:
         new_theme = "light" if self.settings.theme == "dark" else "dark"
         self._apply_theme(new_theme)
+        self._refresh_settings_dirty_ui()
+
+    def action_save_settings(self) -> None:
         save_settings(self.settings)
+        self._saved_settings_snapshot = self._settings_snapshot(self.settings)
+        self._refresh_settings_dirty_ui()
+        self.lbl_status.setText("Настройки сохранены.")
+
+    def action_reset_settings(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "Сбросить настройки",
+            "Вернуть все настройки к заводским значениям по умолчанию?",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        keep_in = self.settings.last_input_dir
+        keep_out = self.settings.last_output_dir
+        self.settings = AppSettings(last_input_dir=keep_in, last_output_dir=keep_out)
+        self._apply_theme(self.settings.theme)
+        self._sync_controls_from_settings()
+        self._refresh_engine_pill()
+        self._update_all_output_paths()
+        self._refresh_settings_dirty_ui()
+        if self._current_record() is not None and not self._is_batch_running:
+            self._schedule_preview(delay_ms=0, force_fast=True)
+        self.lbl_status.setText("Настройки сброшены к значениям по умолчанию (нажмите «Сохранить настройки» для записи).")
 
     def _sync_controls_from_settings(self) -> None:
         self._updating_controls = True
         try:
             self.cmb_engine.setCurrentIndex(max(0, self.cmb_engine.findData(self.settings.engine_mode.value)))
             self.cmb_color.setCurrentIndex(max(0, self.cmb_color.findData(self.settings.color_mode.value)))
+            self.slider_global_contrast.setValue(int(self.settings.contrast))
+            self.lbl_global_contrast.setText(f"{int(self.settings.contrast):+d}%" if self.settings.contrast else "0%")
             self.cmb_sensitivity.setCurrentIndex(max(0, self.cmb_sensitivity.findData(self.settings.sensitivity.value)))
             self.cmb_layout.setCurrentIndex(max(0, self.cmb_layout.findData(self.settings.layout_mode)))
             self.spin_margins.setValue(self.settings.margins_mm)
@@ -651,11 +781,27 @@ class MainWindow(QMainWindow):
         finally:
             self._updating_controls = False
 
+    def _on_global_contrast_changed(self, value: int) -> None:
+        self.lbl_global_contrast.setText(f"{int(value):+d}%" if value else "0%")
+        if self._updating_controls:
+            return
+        self.settings.contrast = int(value)
+        rec = self._current_record()
+        if rec is not None and rec.overrides.contrast is None:
+            self._updating_controls = True
+            self.spin_contrast.setValue(int(value))
+            self.slider_contrast.setValue(int(value))
+            self._updating_controls = False
+        self._refresh_settings_dirty_ui()
+        if rec is not None and not self._is_batch_running:
+            self._schedule_preview(delay_ms=70, force_fast=True)
+
     def _on_setting_changed(self) -> None:
         if self._updating_controls:
             return
         self.settings.engine_mode = EngineMode(self.cmb_engine.currentData())
         self.settings.color_mode = ColorMode(self.cmb_color.currentData())
+        self.settings.contrast = int(self.slider_global_contrast.value())
         self.settings.sensitivity = ContentSensitivity(self.cmb_sensitivity.currentData())
         self.settings.layout_mode = str(self.cmb_layout.currentData())
         self.settings.margins_mm = float(self.spin_margins.value())
@@ -669,7 +815,7 @@ class MainWindow(QMainWindow):
         self.settings.auto_pdf_per_folder = self.chk_auto_pdf.isChecked()
         self.settings.max_workers = int(self.spin_workers.value())
 
-        save_settings(self.settings)
+        self._refresh_settings_dirty_ui()
         self._refresh_engine_pill()
         self._update_all_output_paths()
         if self._current_record() is not None and not self._is_batch_running:
@@ -677,7 +823,7 @@ class MainWindow(QMainWindow):
 
     def _on_st_path_edited(self) -> None:
         self.settings.scantailor_cli_path = self.txt_st_path.text().strip()
-        save_settings(self.settings)
+        self._refresh_settings_dirty_ui()
         self._refresh_engine_pill()
 
     def action_browse_scantailor(self) -> None:
@@ -746,8 +892,8 @@ class MainWindow(QMainWindow):
         if folder:
             self.output_dir = folder
             self.settings.last_output_dir = folder
-            save_settings(self.settings)
             self.btn_out_dir.setToolTip(folder)
+            self.btn_reveal_out.setToolTip(folder)
             self.lbl_paths_hint.setText(f"Вывод: {folder}")
             self._update_all_output_paths()
 
@@ -773,7 +919,6 @@ class MainWindow(QMainWindow):
         default_out = str(Path(folder).parent / f"{Path(folder).name}_готово")
         self.output_dir = default_out
         self.settings.last_output_dir = default_out
-        save_settings(self.settings)
         self.btn_out_dir.setToolTip(self.output_dir)
         self.btn_reveal_out.setToolTip(self.output_dir)
         self.lbl_paths_hint.setText(f"Вывод: {self.output_dir}")
@@ -882,6 +1027,8 @@ class MainWindow(QMainWindow):
             extras.append(f"{eff_ang:+.1f}°")
         if rec.overrides.has_any():
             extras.append("ручн.")
+        if rec.dirty:
+            extras.append("изм.")
         suffix = f"  [{' '.join(extras)}]" if extras else ""
         tooltip = f"{rec.rel_path}\nСтатус: {rec.status.label}"
         if rec.review_reasons:
@@ -925,6 +1072,29 @@ class MainWindow(QMainWindow):
                 item.setToolTip(tip)
                 break
 
+    def _unsaved_records_count(self) -> int:
+        return sum(
+            1
+            for r in self.records
+            if r.dirty
+            or r.status in (DocStatus.PENDING, DocStatus.NEEDS_REVIEW, DocStatus.ERROR)
+            or (
+                r.status in (DocStatus.OK, DocStatus.APPROVED)
+                and (not r.output_path or not Path(r.output_path).is_file())
+            )
+        )
+
+    def _update_save_all_badge(self) -> None:
+        unsaved = self._unsaved_records_count()
+        if unsaved > 0:
+            self.btn_save_all.setText(f"💾 Сохранить всё ({unsaved})")
+            self.btn_save_all.setObjectName("primaryBtn")
+        else:
+            self.btn_save_all.setText("💾 Сохранить всё")
+            self.btn_save_all.setObjectName("")
+        self.btn_save_all.style().unpolish(self.btn_save_all)
+        self.btn_save_all.style().polish(self.btn_save_all)
+
     def _refresh_filter_counts(self) -> None:
         total = len(self.records)
         rev = sum(1 for r in self.records if r.status == DocStatus.NEEDS_REVIEW)
@@ -935,6 +1105,7 @@ class MainWindow(QMainWindow):
         self.btn_flt_ok.setText(f"Ок ({ok})")
         self.btn_flt_err.setText(f"Ош. ({err})")
         self.lbl_counters.setText(f"Готово: {ok} • Проверка: {rev} • Ошибки: {err}")
+        self._update_save_all_badge()
 
     def _current_record(self) -> DocumentRecord | None:
         if 0 <= self._current_record_idx < len(self.records):
@@ -969,6 +1140,9 @@ class MainWindow(QMainWindow):
             ang = rec.effective_deskew_angle()
             self.spin_angle.setValue(ang)
             self.slider_angle.setValue(int(round(ang * 10)))
+            eff_contrast = rec.overrides.contrast if rec.overrides.contrast is not None else self.settings.contrast
+            self.spin_contrast.setValue(int(eff_contrast))
+            self.slider_contrast.setValue(int(eff_contrast))
             conf_pct = f"{rec.orientation_confidence * 100:.0f}%" if rec.orientation_confidence > 0 else "—"
             self.lbl_page_info.setText(
                 f"{rec.rel_path}\n"
@@ -1057,6 +1231,12 @@ class MainWindow(QMainWindow):
             return
         self.lbl_status.setText(f"Ошибка предпросмотра: {err}")
 
+    def _mark_record_dirty(self, rec: DocumentRecord) -> None:
+        rec.dirty = True
+        if 0 <= self._current_record_idx < len(self.records) and self.records[self._current_record_idx] is rec:
+            self._update_single_list_item(self._current_record_idx)
+        self._update_save_all_badge()
+
     def _on_angle_slider_changed(self, value: int) -> None:
         if self._updating_controls:
             return
@@ -1067,6 +1247,7 @@ class MainWindow(QMainWindow):
         rec = self._current_record()
         if rec is not None:
             rec.overrides.deskew_angle = deg
+            self._mark_record_dirty(rec)
             self._schedule_preview(delay_ms=70, force_fast=True)
 
     def _on_angle_spin_changed(self, deg: float) -> None:
@@ -1078,7 +1259,44 @@ class MainWindow(QMainWindow):
         rec = self._current_record()
         if rec is not None:
             rec.overrides.deskew_angle = float(deg)
+            self._mark_record_dirty(rec)
             self._schedule_preview(delay_ms=70, force_fast=True)
+
+    def _on_contrast_slider_changed(self, value: int) -> None:
+        if self._updating_controls:
+            return
+        self._updating_controls = True
+        self.spin_contrast.setValue(int(value))
+        self._updating_controls = False
+        rec = self._current_record()
+        if rec is not None:
+            rec.overrides.contrast = int(value)
+            self._mark_record_dirty(rec)
+            self._schedule_preview(delay_ms=60, force_fast=True)
+
+    def _on_contrast_spin_changed(self, value: int) -> None:
+        if self._updating_controls:
+            return
+        self._updating_controls = True
+        self.slider_contrast.setValue(int(value))
+        self._updating_controls = False
+        rec = self._current_record()
+        if rec is not None:
+            rec.overrides.contrast = int(value)
+            self._mark_record_dirty(rec)
+            self._schedule_preview(delay_ms=60, force_fast=True)
+
+    def action_reset_contrast_auto(self) -> None:
+        rec = self._current_record()
+        if rec is None:
+            return
+        rec.overrides.contrast = None
+        self._updating_controls = True
+        self.spin_contrast.setValue(int(self.settings.contrast))
+        self.slider_contrast.setValue(int(self.settings.contrast))
+        self._updating_controls = False
+        self._mark_record_dirty(rec)
+        self._schedule_preview(delay_ms=0, force_fast=True)
 
     def action_rotate_step(self, delta_cw: int) -> None:
         rec = self._current_record()
@@ -1086,6 +1304,7 @@ class MainWindow(QMainWindow):
             return
         base = rec.effective_rotation_90()
         rec.overrides.rotation_90 = (base + delta_cw) % 360
+        self._mark_record_dirty(rec)
         # 4-corner quad lives in original source coords before rotation, so it stays intact!
         self._schedule_preview(delay_ms=0, force_fast=True, reset_view=False)
 
@@ -1094,6 +1313,7 @@ class MainWindow(QMainWindow):
         if rec is None:
             return
         rec.overrides.deskew_angle = None
+        self._mark_record_dirty(rec)
         self._schedule_preview(delay_ms=0, force_fast=True)
 
     def action_auto_crop(self) -> None:
@@ -1103,6 +1323,7 @@ class MainWindow(QMainWindow):
         rec.overrides.disable_crop = False
         rec.overrides.quad_norm = None
         rec.overrides.crop_box_norm = None
+        self._mark_record_dirty(rec)
         self._schedule_preview(delay_ms=0, force_fast=True)
 
     def action_full_page(self) -> None:
@@ -1112,6 +1333,7 @@ class MainWindow(QMainWindow):
         rec.overrides.disable_crop = True
         rec.overrides.quad_norm = full_page_quad_norm()
         rec.overrides.crop_box_norm = (0.0, 0.0, 1.0, 1.0)
+        self._mark_record_dirty(rec)
         self._schedule_preview(delay_ms=0, force_fast=True)
 
     def action_reset_overrides(self) -> None:
@@ -1119,6 +1341,7 @@ class MainWindow(QMainWindow):
         if rec is None:
             return
         rec.overrides.clear()
+        self._mark_record_dirty(rec)
         self._schedule_preview(delay_ms=0, force_fast=True, reset_view=True)
 
     def _on_canvas_quad_changed(self, quad_norm: list[list[float]]) -> None:
@@ -1131,7 +1354,18 @@ class MainWindow(QMainWindow):
         if rec is not None:
             warped = rotate_90_cw(warped, rec.effective_rotation_90())
         eff_color = (rec.overrides.color_mode if rec else None) or self.settings.color_mode
-        out_live = warped if eff_color == ColorMode.NATURAL else self.pipeline.opencv.apply_color_mode(warped, eff_color)
+        eff_contrast = (
+            int(rec.overrides.contrast)
+            if rec is not None and rec.overrides.contrast is not None
+            else int(self.settings.contrast)
+        )
+        if eff_color == ColorMode.BW and abs(eff_contrast) >= 1:
+            warped = self.pipeline.opencv.apply_contrast(warped, eff_contrast)
+            out_live = self.pipeline.opencv.apply_color_mode(warped, eff_color)
+        else:
+            out_live = warped if eff_color == ColorMode.NATURAL else self.pipeline.opencv.apply_color_mode(warped, eff_color)
+            if abs(eff_contrast) >= 1:
+                out_live = self.pipeline.opencv.apply_contrast(out_live, eff_contrast)
         self.preview_widget.canvas_result.set_image(out_live, reset_view=False)
 
     def _on_canvas_quad_committed(self, quad_norm: list[list[float]]) -> None:
@@ -1140,6 +1374,7 @@ class MainWindow(QMainWindow):
             return
         rec.overrides.disable_crop = False
         rec.overrides.quad_norm = [[float(p[0]), float(p[1])] for p in quad_norm]
+        self._mark_record_dirty(rec)
         self._schedule_preview(delay_ms=40, force_fast=True)
 
     # ---------------- Navigation & Save ----------------
@@ -1190,6 +1425,7 @@ class MainWindow(QMainWindow):
                 cached_source_bgr=self._cached_source_bgr if self._cached_source_path == rec.input_path else None,
             )
             rec.status = DocStatus.APPROVED
+            rec.dirty = False
             BatchCheckpointStore(self.output_dir).append(rec)
             self._on_preview_done(self._preview_seq, res, reset_view=False)
             self._refresh_filter_counts()
@@ -1197,6 +1433,135 @@ class MainWindow(QMainWindow):
             self.action_next_doc()
         except Exception as exc:
             QMessageBox.critical(self, "Ошибка сохранения", str(exc))
+
+    def action_reset_all(self, skip_confirm: bool = False) -> None:
+        if not self.records or self._is_batch_running:
+            return
+        if not skip_confirm:
+            ans = QMessageBox.question(
+                self,
+                "Сбросить всё",
+                f"Сбросить все ручные правки, статусы и файл прогресса (.archivescan_state.jsonl) "
+                f"для всех {len(self.records)} документов?\n\n"
+                "Уже сохранённые изображения на диске останутся нетронутыми до повторного сохранения.",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        for rec in self.records:
+            rec.overrides.clear()
+            rec.status = DocStatus.PENDING
+            rec.dirty = False
+            rec.review_reasons.clear()
+            rec.error_message = ""
+            rec.detected_rotation_90 = 0
+            rec.orientation_confidence = 0.0
+            rec.detected_skew_angle = 0.0
+            rec.skew_confidence = 0.0
+            rec.quad_norm = None
+            rec.quad_confidence = 0.0
+        BatchCheckpointStore(self.output_dir).clear()
+        self.progress_bar.setValue(0)
+        self._refresh_filter_counts()
+        self._rebuild_doc_list()
+        if self._current_record() is not None:
+            self._sync_manual_controls(self._current_record())
+            self._update_review_banner(self._current_record())
+            self._schedule_preview(delay_ms=0, force_fast=True, reset_view=True)
+        self.lbl_status.setText("Все правки и статусы сброшены. Файл прогресса удалён.")
+
+    def action_save_all(self, skip_confirm: bool = False) -> None:
+        if not self.records:
+            if not skip_confirm:
+                QMessageBox.warning(self, "Нет файлов", "Сначала откройте папку или выберите файлы со сканами.")
+            return
+        if self._is_batch_running:
+            return
+        unsaved = self._unsaved_records_count()
+        if unsaved == 0:
+            if not skip_confirm:
+                QMessageBox.information(self, "Всё сохранено", "Все документы уже обработаны и сохранены.")
+            return
+        if not skip_confirm:
+            dirty_cnt = sum(1 for r in self.records if r.dirty)
+            msg = (
+                f"К сохранению: {unsaved} из {len(self.records)} документов"
+                + (f" (изменённых вручную: {dirty_cnt})" if dirty_cnt else "")
+                + f".\nРучные правки будут учтены.\n\nПапка вывода:\n{self.output_dir}\n\nСохранить всё сейчас?"
+            )
+            ans = QMessageBox.question(self, "Сохранить всё", msg)
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        self._launch_batch_worker(resume=True)
+
+    def action_finish_case(self, interactive: bool = True) -> None:
+        if self._is_batch_running:
+            return
+        if not self.records:
+            BatchCheckpointStore(self.output_dir).clear()
+            if interactive and Path(self.output_dir).is_dir():
+                self.action_open_output_dir()
+            return
+
+        unsaved = self._unsaved_records_count()
+        if unsaved > 0 and interactive:
+            box = QMessageBox(self)
+            box.setWindowTitle("Завершить дело")
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setText(
+                f"Осталось несохранённых или изменённых документов: {unsaved}.\n"
+                "Сохранить их перед завершением дела?"
+            )
+            btn_save = box.addButton("Сохранить и завершить", QMessageBox.ButtonRole.AcceptRole)
+            btn_as_is = box.addButton("Завершить как есть", QMessageBox.ButtonRole.DestructiveRole)
+            btn_cancel = box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_save)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_cancel:
+                return
+            if clicked == btn_save:
+                self._finish_after_batch = True
+                self.action_save_all(skip_confirm=True)
+                return
+            if clicked != btn_as_is:
+                return
+
+        self._complete_finish_case(interactive=interactive)
+
+    def _complete_finish_case(self, interactive: bool = True) -> None:
+        BatchCheckpointStore(self.output_dir).clear()
+        saved_count = sum(1 for r in self.records if r.output_path and Path(r.output_path).is_file())
+        self.lbl_status.setText("Дело завершено — временный файл прогресса (.archivescan_state.jsonl) удалён.")
+        if not interactive:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Дело завершено")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(
+            f"Готово! Сохранено документов: {saved_count} из {len(self.records)}.\n"
+            "Временный файл прогресса (.archivescan_state.jsonl) удалён.\n\n"
+            f"Папка вывода:\n{self.output_dir}"
+        )
+        btn_open = box.addButton("Открыть папку с готовыми документами", QMessageBox.ButtonRole.AcceptRole)
+        btn_pdf = box.addButton("Собрать PDF и открыть папку", QMessageBox.ButtonRole.ActionRole)
+        btn_close = box.addButton("Закрыть окно", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_open)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked == btn_open:
+            self.action_open_output_dir()
+        elif clicked == btn_pdf:
+            ready_paths = [
+                r.output_path for r in self.records if r.output_path and Path(r.output_path).is_file()
+            ]
+            if not ready_paths:
+                QMessageBox.warning(self, "Нет готовых файлов", "Нет сохранённых изображений для сборки PDF.")
+                return
+            pdf_path = str(Path(self.output_dir) / "дело_готово.pdf")
+            self._open_folder_after_pdf = True
+            self._start_pdf_worker(mode="single", image_paths=ready_paths, pdf_path=pdf_path)
+        elif clicked == btn_close:
+            self.close()
 
     # ---------------- Batch Processing ----------------
 
@@ -1207,7 +1572,10 @@ class MainWindow(QMainWindow):
         if self._is_batch_running:
             return
 
-        done_already = sum(1 for r in self.records if r.status in (DocStatus.OK, DocStatus.APPROVED) and Path(r.output_path).is_file())
+        done_already = sum(
+            1 for r in self.records
+            if not r.dirty and r.status in (DocStatus.OK, DocStatus.APPROVED) and Path(r.output_path).is_file()
+        )
         remaining = len(self.records) - done_already
         if remaining == 0:
             ans = QMessageBox.question(
@@ -1233,6 +1601,17 @@ class MainWindow(QMainWindow):
             if ans != QMessageBox.StandardButton.Yes:
                 return
 
+        self._launch_batch_worker(resume=resume)
+
+    def _launch_batch_worker(self, resume: bool = True) -> None:
+        done_already = (
+            sum(
+                1 for r in self.records
+                if not r.dirty and r.status in (DocStatus.OK, DocStatus.APPROVED) and r.output_path and Path(r.output_path).is_file()
+            )
+            if resume
+            else 0
+        )
         self._set_batch_ui_state(running=True)
         self.progress_bar.setMaximum(max(1, len(self.records)))
         self.progress_bar.setValue(done_already)
@@ -1284,6 +1663,9 @@ class MainWindow(QMainWindow):
         self.btn_open_folder.setEnabled(not running)
         self.btn_open_files.setEnabled(not running)
         self.btn_save_next.setEnabled(not running)
+        self.btn_save_all.setEnabled(not running)
+        self.btn_reset_all.setEnabled(not running)
+        self.btn_finish_case.setEnabled(not running)
         self.btn_pdf.setEnabled(not running)
 
     def _on_batch_progress(self, prog: BatchProgress) -> None:
@@ -1311,8 +1693,12 @@ class MainWindow(QMainWindow):
         self._refresh_filter_counts()
         self._rebuild_doc_list()
         if prog.phase == "cancelled":
+            self._finish_after_batch = False
             self.lbl_status.setText(f"Остановлено: {prog.done}/{prog.total}. Прогресс сохранён.")
             QMessageBox.information(self, "Остановлено", f"Обработано {prog.done} из {prog.total}.\nПри следующем запуске можно продолжить с места остановки.")
+        elif self._finish_after_batch:
+            self._finish_after_batch = False
+            self._complete_finish_case(interactive=True)
         else:
             self.lbl_status.setText(f"Готово: {prog.ok} успешно, {prog.review} на проверку, {prog.errors} ошибок.")
             review_hint = (
@@ -1328,6 +1714,7 @@ class MainWindow(QMainWindow):
             )
 
     def _on_batch_failed(self, err: str) -> None:
+        self._finish_after_batch = False
         self._set_batch_ui_state(running=False)
         self._batch_processor = None
         QMessageBox.critical(self, "Ошибка пакетной обработки", err)
@@ -1387,9 +1774,14 @@ class MainWindow(QMainWindow):
     def _on_pdf_done(self, msg: str) -> None:
         self.btn_pdf.setEnabled(True)
         self.lbl_status.setText("Сборка PDF завершена")
+        should_open = self._open_folder_after_pdf
+        self._open_folder_after_pdf = False
+        if should_open:
+            self.action_open_output_dir()
         QMessageBox.information(self, "PDF готов", msg)
 
     def _on_pdf_failed(self, err: str) -> None:
+        self._open_folder_after_pdf = False
         self.btn_pdf.setEnabled(True)
         self.lbl_status.setText("Ошибка сборки PDF")
         QMessageBox.critical(self, "Ошибка PDF", err)
@@ -1406,6 +1798,42 @@ class MainWindow(QMainWindow):
             if ans != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
+
+        dirty_docs = sum(1 for r in self.records if r.dirty)
+        if dirty_docs > 0:
+            ans = QMessageBox.question(
+                self,
+                "Несохранённые правки",
+                f"Есть несохранённые ручные правки ({dirty_docs} док.).\n"
+                "Закрыть программу без сохранения этих правок?",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+
+        if self._settings_dirty:
+            box = QMessageBox(self)
+            box.setWindowTitle("Несохранённые настройки")
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setText("Вы изменили настройки программы.\nСохранить их как настройки по умолчанию перед выходом?")
+            btn_save = box.addButton("Сохранить", QMessageBox.ButtonRole.AcceptRole)
+            btn_discard = box.addButton("Не сохранять", QMessageBox.ButtonRole.DestructiveRole)
+            btn_cancel = box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_save)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_cancel:
+                event.ignore()
+                return
+            if clicked == btn_save:
+                save_settings(self.settings)
+                self._saved_settings_snapshot = self._settings_snapshot(self.settings)
+                self._settings_dirty = False
+            elif clicked != btn_discard:
+                event.ignore()
+                return
+
+        if self._is_batch_running and self._batch_processor:
             self._batch_processor.cancel()
             if self._batch_thread is not None and self._batch_thread.isRunning():
                 self._batch_thread.wait(5000)
@@ -1420,7 +1848,12 @@ class MainWindow(QMainWindow):
             self._pdf_thread.quit()
             self._pdf_thread.wait(2500)
 
-        save_settings(self.settings)
+        # Auto-delete checkpoint JSONL when every document in the session is cleanly saved
+        if self.records:
+            saved_cnt = sum(1 for r in self.records if r.output_path and Path(r.output_path).is_file())
+            if saved_cnt >= 1 and self._unsaved_records_count() == 0:
+                BatchCheckpointStore(self.output_dir).clear()
+
         super().closeEvent(event)
 
 

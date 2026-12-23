@@ -106,6 +106,7 @@ class AppSettings:
     remove_folder_spine: bool = True
     output_format: OutputFormat = OutputFormat.JPG
     jpeg_quality: int = 92
+    contrast: int = 0
     auto_pdf_per_folder: bool = False
     max_workers: int = _default_workers()
     theme: str = "dark"
@@ -143,6 +144,8 @@ class AppSettings:
                     kwargs[k] = max(0.3, min(0.99, float(v)))
                 elif k == "jpeg_quality":
                     kwargs[k] = max(50, min(100, int(v)))
+                elif k == "contrast":
+                    kwargs[k] = max(-50, min(100, int(v)))
                 elif k == "max_workers":
                     kwargs[k] = max(1, min(16, int(v)))
                 elif k == "layout_mode":

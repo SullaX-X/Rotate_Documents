@@ -116,11 +116,25 @@ def _run_self_test(report_path: str | None = None) -> int:
         )
         cx, cy, cw, ch = box
         cleaned = OpenCVArchivalBackend.apply_color_mode(aligned[cy : cy + ch, cx : cx + cw], ColorMode.CLEAN_PRINT)
-        ok = cleaned is not None and cleaned.size > 0
+        c_zero = OpenCVArchivalBackend.apply_contrast(img, 0)
+        c_plus = OpenCVArchivalBackend.apply_contrast(img, 40)
+        c_minus = OpenCVArchivalBackend.apply_contrast(img, -20)
+        std_base = float(np.std(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)))
+        std_plus = float(np.std(cv2.cvtColor(c_plus, cv2.COLOR_BGR2GRAY)))
+        std_minus = float(np.std(cv2.cvtColor(c_minus, cv2.COLOR_BGR2GRAY)))
+        contrast_ok = (
+            c_zero is img
+            and c_plus.shape == img.shape
+            and c_minus.shape == img.shape
+            and abs(std_plus - std_base) > 0.5
+            and abs(std_minus - std_base) > 0.5
+        )
+        ok = cleaned is not None and cleaned.size > 0 and contrast_ok
         record_check(
             "opencv_engine",
             ok,
-            f"skew={angle:.1f} (conf={s_conf:.2f}), box={box}, out_shape={cleaned.shape}, warnings={len(warns)}",
+            f"skew={angle:.1f} (conf={s_conf:.2f}), box={box}, out_shape={cleaned.shape}, "
+            f"contrast_std={std_base:.1f}/{std_plus:.1f}/{std_minus:.1f}, warnings={len(warns)}",
         )
     except Exception as exc:
         record_check("opencv_engine", False, f"OpenCV error: {exc}")
@@ -167,12 +181,24 @@ def _run_self_test(report_path: str | None = None) -> int:
         if not avail:
             record_check("scantailor_cli", False, msg, required=require_st)
         else:
-            st_out, st_meta = st.process_image(img, dpi=150, settings=AppSettings())
-            ok = st_out is not None and st_out.size > 0
+            st_page = np.full((1400, 1000, 3), 255, dtype=np.uint8)
+            cv2.rectangle(st_page, (40, 40), (960, 1360), (45, 45, 45), 4)
+            for y in range(110, 1300, 48):
+                cv2.rectangle(st_page, (80, y), (920, y + 14), (35, 35, 35), -1)
+            st_out_auto, st_meta_auto = st.process_image(
+                st_page, dpi=150, settings=AppSettings(), disable_crop=False
+            )
+            st_out_full, st_meta_full = st.process_image(
+                st_page, dpi=150, settings=AppSettings(), disable_crop=True
+            )
+            ah, aw = st_out_auto.shape[:2]
+            fh, fw = st_out_full.shape[:2]
+            ok = aw >= 650 and ah >= 900 and fw >= 650 and fh >= 900
             record_check(
                 "scantailor_cli",
                 ok,
-                f"exe={exe}, out_shape={st_out.shape}, meta={st_meta}",
+                f"exe={exe}, auto_shape={st_out_auto.shape}, full_shape={st_out_full.shape}, "
+                f"meta_auto={st_meta_auto}, meta_full={st_meta_full}",
                 required=require_st,
             )
     except Exception as exc:

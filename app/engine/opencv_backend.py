@@ -475,3 +475,21 @@ class OpenCVArchivalBackend:
                 clean_inv[labels == lbl] = 255
         clean_bw = 255 - clean_inv
         return cv2.cvtColor(clean_bw, cv2.COLOR_GRAY2BGR)
+
+    @staticmethod
+    def apply_contrast(img_bgr: np.ndarray, contrast_pct: int | float) -> np.ndarray:
+        """Adjust image contrast on LAB lightness channel around midpoint 128.
+
+        Args:
+            img_bgr: Source BGR image.
+            contrast_pct: Percentage in [-50, +100]. 0 keeps the image unchanged.
+        """
+        pct = max(-50.0, min(100.0, float(contrast_pct)))
+        if abs(pct) < 1.0:
+            return img_bgr
+        alpha = 1.0 + (pct / 100.0)
+        lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
+        l_chan, a_chan, b_chan = cv2.split(lab)
+        l_adj = np.clip((l_chan.astype(np.float32) - 128.0) * alpha + 128.0, 0.0, 255.0).astype(np.uint8)
+        merged = cv2.merge([l_adj, a_chan, b_chan])
+        return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)

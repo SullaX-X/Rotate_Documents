@@ -169,6 +169,11 @@ class DocumentPipeline:
 
         # Stage 4: Fine residual deskew (only if noticeable tilt remains after perspective warp)
         effective_color = record.overrides.color_mode or settings.color_mode
+        effective_contrast = (
+            int(record.overrides.contrast)
+            if record.overrides.contrast is not None
+            else int(settings.contrast)
+        )
         border_mode = "paper" if effective_color.value == "natural" else "white"
 
         if record.overrides.deskew_angle is not None:
@@ -206,19 +211,23 @@ class DocumentPipeline:
             and self.scantailor.check_availability(settings.scantailor_cli_path)[0]
         ):
             try:
-                uh, uw = upright_bgr.shape[:2]
                 st_manual_angle = float(record.overrides.deskew_angle) if record.overrides.deskew_angle is not None else None
                 # Respect already-applied 4-corner perspective warp when manual/DocAligner cropped
-                st_crop = (0, 0, uw, uh) if (crop_disabled or quad_source in ("manual", "docaligner_ai")) else None
+                st_disable_crop = bool(crop_disabled or quad_source in ("manual", "docaligner_ai"))
+                st_in = upright_bgr
+                if effective_color.value == "bw" and abs(effective_contrast) >= 1:
+                    st_in = self.opencv.apply_contrast(upright_bgr, effective_contrast)
                 output_bgr, meta = self.scantailor.process_image(
-                    upright_bgr,
+                    st_in,
                     dpi=dpi,
                     settings=settings,
                     manual_angle=st_manual_angle,
-                    manual_crop_px=st_crop,
+                    manual_crop_px=None,
                     color_mode_override=record.overrides.color_mode,
-                    disable_crop=(st_crop is not None),
+                    disable_crop=st_disable_crop,
                 )
+                if effective_color.value != "bw" and abs(effective_contrast) >= 1:
+                    output_bgr = self.opencv.apply_contrast(output_bgr, effective_contrast)
                 engine_label = meta.get("engine", "ScanTailor CLI")
             except Exception as exc:
                 logger.warning("ScanTailor fallback for %s: %s", record.input_path, exc)
@@ -226,7 +235,13 @@ class DocumentPipeline:
                 output_bgr = None
 
         if output_bgr is None:
-            output_bgr = self.opencv.apply_color_mode(straight_bgr, effective_color)
+            if effective_color.value == "bw" and abs(effective_contrast) >= 1:
+                contrasted = self.opencv.apply_contrast(straight_bgr, effective_contrast)
+                output_bgr = self.opencv.apply_color_mode(contrasted, effective_color)
+            else:
+                output_bgr = self.opencv.apply_color_mode(straight_bgr, effective_color)
+                if abs(effective_contrast) >= 1:
+                    output_bgr = self.opencv.apply_contrast(output_bgr, effective_contrast)
 
         record.engine_used = engine_label
         record.review_reasons = review_reasons
@@ -255,6 +270,7 @@ class DocumentPipeline:
                 record.error_message = f"Не удалось сохранить файл: {record.output_path}"
                 record.processing_ms = (time.perf_counter() - t0) * 1000.0
                 raise RuntimeError(record.error_message)
+            record.dirty = False
 
         record.processing_ms = (time.perf_counter() - t0) * 1000.0
         return PreviewResult(

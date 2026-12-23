@@ -167,9 +167,10 @@ class BatchProcessor:
                 rec.rel_path = rel
                 rec.output_path = out_path
 
-            # Resume skip if already successfully processed and output file exists
+            # Resume skip if already successfully processed, not edited, and output file exists
             if (
                 resume_from_checkpoint
+                and not rec.dirty
                 and rec.status in (DocStatus.OK, DocStatus.APPROVED)
                 and Path(rec.output_path).is_file()
             ):

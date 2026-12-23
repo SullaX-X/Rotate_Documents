@@ -34,6 +34,7 @@ class ManualOverrides:
     crop_box_norm: tuple[float, float, float, float] | None = None
     quad_norm: list[list[float]] | None = None  # 4 corners [[x,y],...] normalized on source image
     color_mode: ColorMode | None = None
+    contrast: int | None = None
     disable_crop: bool = False
 
     def has_any(self) -> bool:
@@ -43,6 +44,7 @@ class ManualOverrides:
             or self.crop_box_norm is not None
             or self.quad_norm is not None
             or self.color_mode is not None
+            or self.contrast is not None
             or self.disable_crop
         )
 
@@ -52,6 +54,7 @@ class ManualOverrides:
         self.crop_box_norm = None
         self.quad_norm = None
         self.color_mode = None
+        self.contrast = None
         self.disable_crop = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -61,6 +64,7 @@ class ManualOverrides:
             "crop_box_norm": list(self.crop_box_norm) if self.crop_box_norm is not None else None,
             "quad_norm": [[round(float(p[0]), 5), round(float(p[1]), 5)] for p in self.quad_norm] if self.quad_norm is not None else None,
             "color_mode": self.color_mode.value if self.color_mode is not None else None,
+            "contrast": self.contrast,
             "disable_crop": self.disable_crop,
         }
 
@@ -87,12 +91,15 @@ class ManualOverrides:
         rot = int(rot_raw) % 360 if rot_raw is not None else None
         deskew_raw = data.get("deskew_angle")
         deskew = float(deskew_raw) if deskew_raw is not None else None
+        contrast_raw = data.get("contrast")
+        contrast = max(-50, min(100, int(contrast_raw))) if contrast_raw is not None else None
         return cls(
             rotation_90=rot,
             deskew_angle=deskew,
             crop_box_norm=crop_norm,
             quad_norm=quad_norm,
             color_mode=color_mode,
+            contrast=contrast,
             disable_crop=bool(data.get("disable_crop", False)),
         )
 
@@ -116,6 +123,7 @@ class DocumentRecord:
     overrides: ManualOverrides = field(default_factory=ManualOverrides)
     processing_ms: float = 0.0
     source_dpi: int = 150
+    dirty: bool = False  # in-memory flag: True when edited by user but not yet saved to output
 
     def effective_rotation_90(self) -> int:
         if self.overrides.rotation_90 is not None:
